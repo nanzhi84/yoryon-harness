@@ -97,13 +97,14 @@ export function isPyreflyConfigured(targetRoot = process.cwd()) {
   }
   const pyprojectPath = path.join(targetRoot, "pyproject.toml");
   if (fs.existsSync(pyprojectPath)) {
+    let content = "";
     try {
-      const content = fs.readFileSync(pyprojectPath, "utf8");
-      if (/^\s*\[tool\.pyrefly(?:\.|\])/m.test(content)) {
-        return true;
-      }
-    } catch {
-      // Ignore unreadable pyproject.toml
+      content = fs.readFileSync(pyprojectPath, "utf8");
+    } catch (err) {
+      if (err instanceof ReferenceError || err instanceof TypeError || !err?.code) throw err;
+    }
+    if (content && /^\s*\[tool\.pyrefly(?:\.|\])/m.test(content)) {
+      return true;
     }
   }
   return false;
@@ -227,18 +228,20 @@ export function resolveGitDir(targetRoot = process.cwd()) {
   if (!fs.existsSync(path.join(targetRoot, ".git"))) {
     return null;
   }
+  const spawnOpts = {
+    cwd: targetRoot,
+    encoding: "utf8",
+    timeout: 5000,
+    env: buildGitIsolatedEnv(targetRoot),
+  };
+  let proc = null;
   try {
-    const proc = spawnSync("git", ["rev-parse", "--git-dir"], {
-      cwd: targetRoot,
-      encoding: "utf8",
-      timeout: 5000,
-      env: buildGitIsolatedEnv(targetRoot),
-    });
-    if (proc.status === 0 && proc.stdout && proc.stdout.trim()) {
-      return path.resolve(targetRoot, proc.stdout.trim());
-    }
-  } catch {
-    // Ignore git resolution errors
+    proc = spawnSync("git", ["rev-parse", "--git-dir"], spawnOpts);
+  } catch (err) {
+    if (err instanceof ReferenceError || err instanceof TypeError) throw err;
+  }
+  if (proc && proc.status === 0 && proc.stdout && proc.stdout.trim()) {
+    return path.resolve(targetRoot, proc.stdout.trim());
   }
   return null;
 }

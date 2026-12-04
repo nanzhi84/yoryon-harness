@@ -1292,15 +1292,14 @@ function isGitIgnored(targetRoot, relPath, gitignorePatterns, { scanExclusions =
   if (scanExclusions && hasIgnoredSegment(relPath)) return true;
   if (isIgnoredByGitignorePatterns(relPath, gitignorePatterns)) return true;
   if (fs.existsSync(path.join(targetRoot, ".git"))) {
+    const spawnOpts = { cwd: targetRoot, timeout: 2000 };
+    let proc = null;
     try {
-      const proc = spawnSync("git", ["check-ignore", "-q", relPath], {
-        cwd: targetRoot,
-        timeout: 2000,
-      });
-      if (proc.status === 0) return true;
-    } catch {
-      // Fall through
+      proc = spawnSync("git", ["check-ignore", "-q", relPath], spawnOpts);
+    } catch (err) {
+      if (err instanceof ReferenceError || err instanceof TypeError) throw err;
     }
+    if (proc && proc.status === 0) return true;
   }
   return false;
 }
@@ -2796,66 +2795,85 @@ export function checkWorkspace(targetRoot = process.cwd()) {
       if (!matchedPattern) continue;
 
       if (CANONICAL_SYNCED_FILES.has(changedFile)) {
-        try {
-          const canonicalPath = path.join(TEMPLATES_DIR, changedFile);
-          const diskPath = path.join(targetRoot, changedFile);
-          if (
-            fs.existsSync(canonicalPath) &&
-            fs.statSync(canonicalPath).isFile() &&
-            fs.existsSync(diskPath) &&
-            fs.statSync(diskPath).isFile()
-          ) {
-            const canonicalBuf = fs.readFileSync(canonicalPath);
-            const diskMatches = fs.readFileSync(diskPath).equals(canonicalBuf);
-            let stagedMatches = true;
-            if (stagedSet.has(changedFile)) {
-              const stagedRes = spawnSync("git", ["show", `:${changedFile}`], {
-                cwd: targetRoot,
-                timeout: 5000,
-                maxBuffer: 20 * 1024 * 1024,
-              });
-              stagedMatches =
-                stagedRes.status === 0 &&
-                Buffer.isBuffer(stagedRes.stdout) &&
-                stagedRes.stdout.equals(canonicalBuf);
+        const canonicalPath = path.join(TEMPLATES_DIR, changedFile);
+        const diskPath = path.join(targetRoot, changedFile);
+        let canonicalBuf = null;
+        let diskBuf = null;
+        if (fs.existsSync(canonicalPath) && fs.existsSync(diskPath)) {
+          try {
+            if (fs.statSync(canonicalPath).isFile() && fs.statSync(diskPath).isFile()) {
+              canonicalBuf = fs.readFileSync(canonicalPath);
+              diskBuf = fs.readFileSync(diskPath);
             }
-            if (diskMatches && stagedMatches) {
-              continue;
+          } catch (err) {
+            if (err instanceof ReferenceError || err instanceof TypeError || !err?.code) {
+              throw err;
             }
           }
-        } catch {
-          // Fall through to TST003 violation
+        }
+        if (canonicalBuf && diskBuf && diskBuf.equals(canonicalBuf)) {
+          let stagedMatches = true;
+          if (stagedSet.has(changedFile)) {
+            const showOpts = {
+              cwd: targetRoot,
+              timeout: 5000,
+              maxBuffer: 20 * 1024 * 1024,
+            };
+            let stagedRes = null;
+            try {
+              stagedRes = spawnSync("git", ["show", `:${changedFile}`], showOpts);
+            } catch (err) {
+              if (err instanceof ReferenceError || err instanceof TypeError) throw err;
+            }
+            stagedMatches = Boolean(
+              stagedRes &&
+                stagedRes.status === 0 &&
+                Buffer.isBuffer(stagedRes.stdout) &&
+                stagedRes.stdout.equals(canonicalBuf)
+            );
+          }
+          if (stagedMatches) {
+            continue;
+          }
         }
       }
 
       if (changedFile === ".agents/hooks.json") {
-        try {
-          const hooksPath = path.join(targetRoot, ".agents", "hooks.json");
-          if (fs.existsSync(hooksPath)) {
-            const parsedHooks = JSON.parse(fs.readFileSync(hooksPath, "utf8"));
-            const guard = parsedHooks?.["harness-doctor-guard"];
-            const hasCanonicalStop =
-              guard &&
-              guard.enabled !== false &&
-              Array.isArray(guard.Stop) &&
-              guard.Stop.some((h) => h && h.command === "harness hook run --agent");
-            const hasCanonicalPreTool =
-              guard &&
-              guard.enabled !== false &&
-              Array.isArray(guard.PreToolUse) &&
-              guard.PreToolUse.some(
-                (entry) =>
-                  entry &&
-                  entry.matcher === "run_command" &&
-                  Array.isArray(entry.hooks) &&
-                  entry.hooks.some((h) => h && h.command === "harness hook pre-tool")
-              );
-            if (hasCanonicalStop && hasCanonicalPreTool) {
-              continue;
+        const hooksPath = path.join(targetRoot, ".agents", "hooks.json");
+        let parsedHooks = null;
+        if (fs.existsSync(hooksPath)) {
+          try {
+            parsedHooks = JSON.parse(fs.readFileSync(hooksPath, "utf8"));
+          } catch (err) {
+            if (
+              !(err instanceof SyntaxError) &&
+              (err instanceof ReferenceError || err instanceof TypeError || !err?.code)
+            ) {
+              throw err;
             }
           }
-        } catch {
-          // Fall through to TST003 violation
+        }
+        if (parsedHooks) {
+          const guard = parsedHooks?.["harness-doctor-guard"];
+          const hasCanonicalStop =
+            guard &&
+            guard.enabled !== false &&
+            Array.isArray(guard.Stop) &&
+            guard.Stop.some((h) => h && h.command === "harness hook run --agent");
+          const hasCanonicalPreTool =
+            guard &&
+            guard.enabled !== false &&
+            Array.isArray(guard.PreToolUse) &&
+            guard.PreToolUse.some(
+              (entry) =>
+                entry &&
+                entry.matcher === "run_command" &&
+                Array.isArray(entry.hooks) &&
+                entry.hooks.some((h) => h && h.command === "harness hook pre-tool")
+            );
+          if (hasCanonicalStop && hasCanonicalPreTool) {
+            continue;
+          }
         }
       }
 

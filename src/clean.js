@@ -254,6 +254,24 @@ export function cleanSandboxes(targetRoot = process.cwd(), options = {}) {
   return { removed, kept, bytesFreed };
 }
 
+function isOperationalFsError(err) {
+  return Boolean(
+    err &&
+      !(err instanceof ReferenceError) &&
+      !(err instanceof TypeError) &&
+      typeof err.code === "string"
+  );
+}
+
+function runGitSync(args, opts) {
+  try {
+    return spawnSync("git", args, opts);
+  } catch (err) {
+    if (err instanceof ReferenceError || err instanceof TypeError) throw err;
+    return { status: 1, stdout: "", stderr: "", error: err };
+  }
+}
+
 /**
  * Resolve the common .git directory for a repository root or linked worktree root.
  */
@@ -265,20 +283,22 @@ export function resolveGitCommonDir(targetRoot = process.cwd()) {
   if (fs.statSync(dotGit).isDirectory()) {
     return dotGit;
   }
-  try {
-    const proc = spawnSync("git", ["rev-parse", "--git-common-dir"], {
-      cwd: targetRoot,
-      encoding: "utf8",
-      timeout: 5000,
-    });
-    if (proc.status === 0 && proc.stdout && proc.stdout.trim()) {
-      const resolved = path.resolve(targetRoot, proc.stdout.trim());
-      if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
-        return resolved;
-      }
+  const proc = runGitSync(["rev-parse", "--git-common-dir"], {
+    cwd: targetRoot,
+    encoding: "utf8",
+    timeout: 5000,
+  });
+  if (proc.status === 0 && proc.stdout && proc.stdout.trim()) {
+    const resolved = path.resolve(targetRoot, proc.stdout.trim());
+    let isDir = false;
+    try {
+      isDir = fs.existsSync(resolved) && fs.statSync(resolved).isDirectory();
+    } catch (err) {
+      if (!isOperationalFsError(err)) throw err;
     }
-  } catch {
-    // Fallback below
+    if (isDir) {
+      return resolved;
+    }
   }
   return null;
 }
@@ -289,17 +309,29 @@ function pruneEmptySubdirs(rootDir) {
   }
   for (const name of fs.readdirSync(rootDir)) {
     const fullPath = path.join(rootDir, name);
+    let stat = null;
     try {
-      const stat = fs.lstatSync(fullPath);
-      if (stat.isDirectory() && !stat.isSymbolicLink()) {
-        pruneEmptySubdirs(fullPath);
-        const remaining = fs.readdirSync(fullPath).filter((n) => n !== ".DS_Store");
-        if (remaining.length === 0) {
+      stat = fs.lstatSync(fullPath);
+    } catch (err) {
+      if (!isOperationalFsError(err)) throw err;
+      continue;
+    }
+    if (stat.isDirectory() && !stat.isSymbolicLink()) {
+      pruneEmptySubdirs(fullPath);
+      let entries = null;
+      try {
+        entries = fs.readdirSync(fullPath);
+      } catch (err) {
+        if (!isOperationalFsError(err)) throw err;
+        continue;
+      }
+      if (entries.filter((n) => n !== ".DS_Store").length === 0) {
+        try {
           fs.rmSync(fullPath, { recursive: true, force: true });
+        } catch (err) {
+          if (!isOperationalFsError(err)) throw err;
         }
       }
-    } catch {
-      // Ignore concurrent deletion
     }
   }
 }
@@ -354,16 +386,17 @@ function hasValidWorktreeGitLink(dirPath) {
 
 function resolveMainRepoBranch(commonGitDir) {
   const headFile = path.join(commonGitDir, "HEAD");
-  try {
-    if (fs.existsSync(headFile)) {
-      const raw = fs.readFileSync(headFile, "utf8").trim();
-      const match = raw.match(/^ref:\s*refs\/heads\/(.+)$/);
-      if (match && match[1]) {
-        return match[1].trim();
-      }
+  if (fs.existsSync(headFile)) {
+    let raw = "";
+    try {
+      raw = fs.readFileSync(headFile, "utf8").trim();
+    } catch (err) {
+      if (!isOperationalFsError(err)) throw err;
     }
-  } catch {
-    // Ignore read errors
+    const match = raw.match(/^ref:\s*refs\/heads\/(.+)$/);
+    if (match && match[1]) {
+      return match[1].trim();
+    }
   }
   if (fs.existsSync(path.join(commonGitDir, "refs", "heads", "main"))) {
     return "main";
@@ -373,16 +406,17 @@ function resolveMainRepoBranch(commonGitDir) {
 
 function resolvePrimaryBranch(commonGitDir) {
   const originHeadFile = path.join(commonGitDir, "refs", "remotes", "origin", "HEAD");
-  try {
-    if (fs.existsSync(originHeadFile)) {
-      const raw = fs.readFileSync(originHeadFile, "utf8").trim();
-      const match = raw.match(/^ref:\s*refs\/remotes\/origin\/(.+)$/);
-      if (match && match[1] && gitBranchExists(commonGitDir, match[1].trim())) {
-        return match[1].trim();
-      }
+  if (fs.existsSync(originHeadFile)) {
+    let raw = "";
+    try {
+      raw = fs.readFileSync(originHeadFile, "utf8").trim();
+    } catch (err) {
+      if (!isOperationalFsError(err)) throw err;
     }
-  } catch {
-    // Ignore read errors
+    const match = raw.match(/^ref:\s*refs\/remotes\/origin\/(.+)$/);
+    if (match && match[1] && gitBranchExists(commonGitDir, match[1].trim())) {
+      return match[1].trim();
+    }
   }
   if (gitBranchExists(commonGitDir, "main")) {
     return "main";
@@ -438,22 +472,15 @@ function resolvePrimaryTargetTrees(mainRepoRoot, primaryBranch) {
   ];
   const targets = [];
   const seenTrees = new Set();
+  const spawnOpts = { cwd: mainRepoRoot, encoding: "utf8", timeout: 5000 };
   for (const ref of candidateRefs) {
-    try {
-      const proc = spawnSync("git", ["rev-parse", "--verify", "--quiet", `${ref}^{tree}`], {
-        cwd: mainRepoRoot,
-        encoding: "utf8",
-        timeout: 5000,
-      });
-      if (proc.status === 0 && proc.stdout) {
-        const treeSha = proc.stdout.trim();
-        if (treeSha && !seenTrees.has(`${ref}:${treeSha}`)) {
-          seenTrees.add(`${ref}:${treeSha}`);
-          targets.push({ ref, treeSha });
-        }
+    const proc = runGitSync(["rev-parse", "--verify", "--quiet", `${ref}^{tree}`], spawnOpts);
+    if (proc.status === 0 && proc.stdout) {
+      const treeSha = proc.stdout.trim();
+      if (treeSha && !seenTrees.has(`${ref}:${treeSha}`)) {
+        seenTrees.add(`${ref}:${treeSha}`);
+        targets.push({ ref, treeSha });
       }
-    } catch {
-      // Ignore unresolvable candidate ref
     }
   }
   return targets;
@@ -468,25 +495,17 @@ function isBranchIntegratedIntoPrimary(
   if (mergedIntoPrimary.has(branchName)) {
     return true;
   }
+  const spawnOpts = { cwd: mainRepoRoot, encoding: "utf8", timeout: 5000 };
   for (const target of primaryTargets) {
-    try {
-      const mergeTreeProc = spawnSync(
-        "git",
-        ["merge-tree", "--write-tree", target.ref, `refs/heads/${branchName}`],
-        {
-          cwd: mainRepoRoot,
-          encoding: "utf8",
-          timeout: 5000,
-        }
-      );
-      if (mergeTreeProc.status === 0 && mergeTreeProc.stdout) {
-        const mergedTreeSha = mergeTreeProc.stdout.trim().split("\n")[0].trim();
-        if (mergedTreeSha && mergedTreeSha === target.treeSha) {
-          return true;
-        }
+    const mergeTreeProc = runGitSync(
+      ["merge-tree", "--write-tree", target.ref, `refs/heads/${branchName}`],
+      spawnOpts
+    );
+    if (mergeTreeProc.status === 0 && mergeTreeProc.stdout) {
+      const mergedTreeSha = mergeTreeProc.stdout.trim().split("\n")[0].trim();
+      if (mergedTreeSha && mergedTreeSha === target.treeSha) {
+        return true;
       }
-    } catch {
-      // Ignore merge-tree inspection errors
     }
   }
   return false;
@@ -501,15 +520,17 @@ function gitBranchExists(commonGitDir, branchName) {
     return true;
   }
   const packedRefs = path.join(commonGitDir, "packed-refs");
-  try {
-    if (fs.existsSync(packedRefs)) {
-      const content = fs.readFileSync(packedRefs, "utf8");
-      const escaped = branchName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const re = new RegExp(`^[0-9a-f]{40,64}\\s+refs/heads/${escaped}\\s*$`, "m");
-      return re.test(content);
+  if (fs.existsSync(packedRefs)) {
+    let content = "";
+    try {
+      content = fs.readFileSync(packedRefs, "utf8");
+    } catch (err) {
+      if (!isOperationalFsError(err)) throw err;
+      return false;
     }
-  } catch {
-    // Ignore packed-refs read errors
+    const escaped = branchName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`^[0-9a-f]{40,64}\\s+refs/heads/${escaped}\\s*$`, "m");
+    return re.test(content);
   }
   return false;
 }
@@ -580,13 +601,18 @@ function removeEmptyParentContainer(wtPhysicalDir, mainRepoRoot, dryRun) {
     !isStrictDescendantPath(resolvedRepo, resolvedParent) &&
     fs.existsSync(parentDir)
   ) {
+    let entries = null;
     try {
-      const siblings = fs.readdirSync(parentDir).filter((n) => n !== ".DS_Store");
-      if (siblings.length === 0 && !dryRun) {
+      entries = fs.readdirSync(parentDir);
+    } catch (err) {
+      if (!isOperationalFsError(err)) throw err;
+    }
+    if (entries && entries.filter((n) => n !== ".DS_Store").length === 0 && !dryRun) {
+      try {
         fs.rmSync(parentDir, { recursive: true, force: true });
+      } catch (err) {
+        if (!isOperationalFsError(err)) throw err;
       }
-    } catch {
-      // Ignore parent cleanup errors
     }
   }
 }
@@ -712,15 +738,15 @@ function hasActiveGitLock(dirPath) {
 }
 
 function loadRepoHarnessJson(repoRoot) {
+  const p = path.join(repoRoot, ".agents", "harness.json");
+  if (!fs.existsSync(p)) return {};
   try {
-    const p = path.join(repoRoot, ".agents", "harness.json");
-    if (fs.existsSync(p) && fs.statSync(p).isFile()) {
-      return JSON.parse(fs.readFileSync(p, "utf8")) || {};
-    }
-  } catch {
-    // Ignore invalid JSON
+    if (!fs.statSync(p).isFile()) return {};
+    return JSON.parse(fs.readFileSync(p, "utf8")) || {};
+  } catch (err) {
+    if (!(err instanceof SyntaxError) && !isOperationalFsError(err)) throw err;
+    return {};
   }
-  return {};
 }
 
 /**
@@ -763,23 +789,35 @@ export function ensureWorktreeSharedPaths(targetRoot = process.cwd()) {
     }
 
     if (!fs.existsSync(srcAbs)) continue;
+    let existingStat;
     try {
-      const existingStat = fs.lstatSync(destAbs, { throwIfNoEntry: false });
-      if (existingStat) {
-        if (existingStat.isSymbolicLink() && !fs.existsSync(destAbs)) {
+      existingStat = fs.lstatSync(destAbs, { throwIfNoEntry: false });
+    } catch (err) {
+      if (!isOperationalFsError(err)) throw err;
+      continue;
+    }
+    if (existingStat) {
+      if (existingStat.isSymbolicLink() && !fs.existsSync(destAbs)) {
+        try {
           fs.rmSync(destAbs, { force: true });
-        } else {
+        } catch (err) {
+          if (!isOperationalFsError(err)) throw err;
           continue;
         }
+      } else {
+        continue;
       }
-
-      fs.mkdirSync(path.dirname(destAbs), { recursive: true });
-      const srcStat = fs.statSync(srcAbs);
-      fs.symlinkSync(srcAbs, destAbs, srcStat.isDirectory() ? "dir" : "file");
-      linked.push(relPath);
-    } catch {
-      // Ignore transient symlink errors
     }
+
+    try {
+      fs.mkdirSync(path.dirname(destAbs), { recursive: true });
+      const linkType = fs.statSync(srcAbs).isDirectory() ? "dir" : "file";
+      fs.symlinkSync(srcAbs, destAbs, linkType);
+    } catch (err) {
+      if (!isOperationalFsError(err)) throw err;
+      continue;
+    }
+    linked.push(relPath);
   }
 
   return { linked };
@@ -885,58 +923,72 @@ export function cleanWorktrees(targetRoot = process.cwd(), options = {}) {
   if (fs.existsSync(worktreesMetaDir) && fs.statSync(worktreesMetaDir).isDirectory()) {
     for (const wtName of fs.readdirSync(worktreesMetaDir)) {
       const wtEntryDir = path.join(worktreesMetaDir, wtName);
+      let isMetaDir = false;
       try {
-        if (!fs.statSync(wtEntryDir).isDirectory()) continue;
-        const isLocked =
-          fs.existsSync(path.join(wtEntryDir, "locked")) || hasActiveGitLock(wtEntryDir);
+        isMetaDir = fs.statSync(wtEntryDir).isDirectory();
+      } catch (err) {
+        if (!isOperationalFsError(err)) throw err;
+        continue;
+      }
+      if (!isMetaDir) continue;
+      const isLocked =
+        fs.existsSync(path.join(wtEntryDir, "locked")) || hasActiveGitLock(wtEntryDir);
 
-        const gitdirFile = path.join(wtEntryDir, "gitdir");
-        if (!fs.existsSync(gitdirFile)) continue;
+      const gitdirFile = path.join(wtEntryDir, "gitdir");
+      if (!fs.existsSync(gitdirFile)) continue;
 
-        const rawTarget = fs.readFileSync(gitdirFile, "utf8").trim();
-        if (!rawTarget) continue;
+      let rawTarget = "";
+      try {
+        rawTarget = fs.readFileSync(gitdirFile, "utf8").trim();
+      } catch (err) {
+        if (!isOperationalFsError(err)) throw err;
+        continue;
+      }
+      if (!rawTarget) continue;
 
-        const wtGitFile = path.resolve(wtEntryDir, rawTarget);
-        const wtPhysicalDir = path.dirname(wtGitFile);
-        const hasGitLink = fs.existsSync(wtGitFile) && fs.existsSync(wtPhysicalDir);
-        const cooling =
-          isCoolingDown(wtEntryDir) ||
-          isCoolingDown(wtPhysicalDir, { requireExplicitOrNonEmpty: true });
+      const wtGitFile = path.resolve(wtEntryDir, rawTarget);
+      const wtPhysicalDir = path.dirname(wtGitFile);
+      const hasGitLink = fs.existsSync(wtGitFile) && fs.existsSync(wtPhysicalDir);
+      const cooling =
+        isCoolingDown(wtEntryDir) ||
+        isCoolingDown(wtPhysicalDir, { requireExplicitOrNonEmpty: true });
 
-        if (isLocked || cooling || hasGitLink) {
-          if (!hasGitLink) {
-            hasCoolingWorktreeMeta = true;
-          }
-          activeWorktreePaths.add(path.resolve(wtPhysicalDir));
-          activeWorktreePaths.add(safeRealpath(wtPhysicalDir));
-          continue;
+      if (isLocked || cooling || hasGitLink) {
+        if (!hasGitLink) {
+          hasCoolingWorktreeMeta = true;
         }
+        activeWorktreePaths.add(path.resolve(wtPhysicalDir));
+        activeWorktreePaths.add(safeRealpath(wtPhysicalDir));
+        continue;
+      }
 
-        recordPruned(wtName);
-        const resolvedWtDir = path.resolve(wtPhysicalDir);
-        const resolvedRepo = path.resolve(mainRepoRoot);
-        const resolvedHome = path.resolve(os.homedir());
-        const isSafeWtTarget =
-          path.basename(wtGitFile) === ".git" &&
-          resolvedWtDir !== resolvedRepo &&
-          resolvedWtDir !== resolvedHome &&
-          resolvedWtDir !== path.parse(resolvedWtDir).root &&
-          !isStrictDescendantPath(resolvedRepo, resolvedWtDir);
-        if (
-          isSafeWtTarget &&
-          fs.existsSync(wtPhysicalDir) &&
-          !hasValidWorktreeGitLink(wtPhysicalDir)
-        ) {
-          if (!dryRun) {
+      recordPruned(wtName);
+      const resolvedWtDir = path.resolve(wtPhysicalDir);
+      const resolvedRepo = path.resolve(mainRepoRoot);
+      const resolvedHome = path.resolve(os.homedir());
+      const isSafeWtTarget =
+        path.basename(wtGitFile) === ".git" &&
+        resolvedWtDir !== resolvedRepo &&
+        resolvedWtDir !== resolvedHome &&
+        resolvedWtDir !== path.parse(resolvedWtDir).root &&
+        !isStrictDescendantPath(resolvedRepo, resolvedWtDir);
+      if (
+        isSafeWtTarget &&
+        fs.existsSync(wtPhysicalDir) &&
+        !hasValidWorktreeGitLink(wtPhysicalDir)
+      ) {
+        if (!dryRun) {
+          try {
             fs.rmSync(wtPhysicalDir, { recursive: true, force: true });
+          } catch (err) {
+            if (!isOperationalFsError(err)) throw err;
+            continue;
           }
-          recordGhostDir(wtPhysicalDir);
         }
-        if (isSafeWtTarget) {
-          removeEmptyParentContainer(wtPhysicalDir, mainRepoRoot, dryRun);
-        }
-      } catch {
-        // Ignore transient worktree metadata errors
+        recordGhostDir(wtPhysicalDir);
+      }
+      if (isSafeWtTarget) {
+        removeEmptyParentContainer(wtPhysicalDir, mainRepoRoot, dryRun);
       }
     }
   }
@@ -962,36 +1014,53 @@ export function cleanWorktrees(targetRoot = process.cwd(), options = {}) {
     for (const entryName of fs.readdirSync(repoWorktreesDir)) {
       if (entryName === ".DS_Store") continue;
       const entryPath = path.join(repoWorktreesDir, entryName);
+      let isDir = false;
       try {
-        if (!fs.statSync(entryPath).isDirectory()) continue;
-        const resolvedEntry = path.resolve(entryPath);
-        const realEntry = safeRealpath(entryPath);
-        if (activeWorktreePaths.has(resolvedEntry) || activeWorktreePaths.has(realEntry)) {
-          continue;
-        }
-        if (isCoolingDown(entryPath, { requireExplicitOrNonEmpty: true })) {
-          activeWorktreePaths.add(resolvedEntry);
-          activeWorktreePaths.add(realEntry);
-          continue;
-        }
-        if (!hasValidWorktreeGitLink(entryPath)) {
-          if (!dryRun) {
+        isDir = fs.statSync(entryPath).isDirectory();
+      } catch (err) {
+        if (!isOperationalFsError(err)) throw err;
+        continue;
+      }
+      if (!isDir) continue;
+      const resolvedEntry = path.resolve(entryPath);
+      const realEntry = safeRealpath(entryPath);
+      if (activeWorktreePaths.has(resolvedEntry) || activeWorktreePaths.has(realEntry)) {
+        continue;
+      }
+      if (isCoolingDown(entryPath, { requireExplicitOrNonEmpty: true })) {
+        activeWorktreePaths.add(resolvedEntry);
+        activeWorktreePaths.add(realEntry);
+        continue;
+      }
+      if (!hasValidWorktreeGitLink(entryPath)) {
+        if (!dryRun) {
+          try {
             fs.rmSync(entryPath, { recursive: true, force: true });
+          } catch (err) {
+            if (!isOperationalFsError(err)) throw err;
+            continue;
           }
-          recordPruned(entryName);
-          recordGhostDir(entryPath);
         }
-      } catch {
-        // Ignore transient directory errors
+        recordPruned(entryName);
+        recordGhostDir(entryPath);
       }
     }
+    let remainingEntries = null;
     try {
-      const remaining = fs.readdirSync(repoWorktreesDir).filter((n) => n !== ".DS_Store");
-      if (remaining.length === 0 && !dryRun) {
+      remainingEntries = fs.readdirSync(repoWorktreesDir);
+    } catch (err) {
+      if (!isOperationalFsError(err)) throw err;
+    }
+    if (
+      remainingEntries &&
+      remainingEntries.filter((n) => n !== ".DS_Store").length === 0 &&
+      !dryRun
+    ) {
+      try {
         fs.rmSync(repoWorktreesDir, { recursive: true, force: true });
+      } catch (err) {
+        if (!isOperationalFsError(err)) throw err;
       }
-    } catch {
-      // Ignore parent cleanup errors
     }
   }
 
@@ -1003,175 +1072,145 @@ export function cleanWorktrees(targetRoot = process.cwd(), options = {}) {
   if (primaryBranch) protectedBranches.add(primaryBranch);
 
   const linkedWorktreeByBranch = new Map();
-  try {
-    const wtListProc = spawnSync("git", ["worktree", "list", "--porcelain"], {
-      cwd: mainRepoRoot,
-      encoding: "utf8",
-      timeout: 5000,
-    });
-    if (wtListProc.status === 0 && wtListProc.stdout) {
-      const blocks = wtListProc.stdout.trim().split(/\n\n+/);
-      for (const block of blocks) {
-        let wtPath = null;
-        let branchName = null;
-        let locked = false;
-        for (const line of block.split("\n")) {
-          if (line.startsWith("worktree ")) {
-            wtPath = line.slice("worktree ".length).trim();
-          } else if (line.startsWith("branch refs/heads/")) {
-            branchName = line.slice("branch refs/heads/".length).trim();
-          } else if (line === "locked" || line.startsWith("locked ")) {
-            locked = true;
-          }
-        }
-        if (!wtPath || !branchName) continue;
-        const resolvedWt = path.resolve(wtPath);
-        const realWt = safeRealpath(wtPath);
-        if (resolvedWt === path.resolve(mainRepoRoot) || realWt === mainRepoReal) {
-          protectedBranches.add(branchName);
-        } else {
-          linkedWorktreeByBranch.set(branchName, { wtPath: resolvedWt, locked });
+  const gitBaseOpts = { cwd: mainRepoRoot, encoding: "utf8", timeout: 5000 };
+  const gitCleanupOpts = {
+    cwd: mainRepoRoot,
+    encoding: "utf8",
+    timeout: 5000,
+    env: { ...process.env, HARNESS_CLEAN_WORKTREES_ACTIVE: "1" },
+  };
+  const wtListProc = runGitSync(["worktree", "list", "--porcelain"], gitBaseOpts);
+  if (wtListProc.status === 0 && wtListProc.stdout) {
+    const blocks = wtListProc.stdout.trim().split(/\n\n+/);
+    for (const block of blocks) {
+      let wtPath = null;
+      let branchName = null;
+      let locked = false;
+      for (const line of block.split("\n")) {
+        if (line.startsWith("worktree ")) {
+          wtPath = line.slice("worktree ".length).trim();
+        } else if (line.startsWith("branch refs/heads/")) {
+          branchName = line.slice("branch refs/heads/".length).trim();
+        } else if (line === "locked" || line.startsWith("locked ")) {
+          locked = true;
         }
       }
+      if (!wtPath || !branchName) continue;
+      const resolvedWt = path.resolve(wtPath);
+      const realWt = safeRealpath(wtPath);
+      if (resolvedWt === path.resolve(mainRepoRoot) || realWt === mainRepoReal) {
+        protectedBranches.add(branchName);
+      } else {
+        linkedWorktreeByBranch.set(branchName, { wtPath: resolvedWt, locked });
+      }
     }
-  } catch {
-    // Ignore git worktree list errors
   }
 
-  try {
-    const mergedIntoPrimary = new Set();
-    if (primaryBranch && gitBranchExists(commonGitDir, primaryBranch)) {
-      const mergedProc = spawnSync(
-        "git",
-        [
-          "for-each-ref",
-          `--merged=refs/heads/${primaryBranch}`,
-          "--format=%(refname:short)",
-          "refs/heads",
-        ],
-        {
-          cwd: mainRepoRoot,
-          encoding: "utf8",
-          timeout: 5000,
-        }
-      );
-      if (mergedProc.status === 0 && mergedProc.stdout) {
-        for (const line of mergedProc.stdout.split("\n")) {
-          const b = line.trim();
-          if (b) mergedIntoPrimary.add(b);
-        }
-      }
-    }
-
-    const refsProc = spawnSync(
-      "git",
+  const mergedIntoPrimary = new Set();
+  if (primaryBranch && gitBranchExists(commonGitDir, primaryBranch)) {
+    const mergedProc = runGitSync(
       [
         "for-each-ref",
-        "--format=%(refname:short)\t%(objectname)\t%(upstream:short)\t%(upstream:track)",
+        `--merged=refs/heads/${primaryBranch}`,
+        "--format=%(refname:short)",
         "refs/heads",
       ],
-      {
-        cwd: mainRepoRoot,
-        encoding: "utf8",
-        timeout: 5000,
-      }
+      gitBaseOpts
     );
-
-    const primaryTargets = resolvePrimaryTargetTrees(mainRepoRoot, primaryBranch);
-
-    if (refsProc.status === 0 && refsProc.stdout) {
-      const branchRecords = [];
-      let primaryBranchSha = null;
-      for (const rawLine of refsProc.stdout.split("\n")) {
-        if (!rawLine.trim()) continue;
-        const [branchName = "", sha = "", upstreamShort = "", upstreamTrack = ""] =
-          rawLine.split("\t");
-        if (!branchName) continue;
-        if (branchName === primaryBranch) {
-          primaryBranchSha = sha;
-        }
-        branchRecords.push({ branchName, sha, upstreamShort, upstreamTrack });
+    if (mergedProc.status === 0 && mergedProc.stdout) {
+      for (const line of mergedProc.stdout.split("\n")) {
+        const b = line.trim();
+        if (b) mergedIntoPrimary.add(b);
       }
+    }
+  }
 
-      for (const { branchName, sha, upstreamShort, upstreamTrack } of branchRecords) {
-        if (protectedBranches.has(branchName)) continue;
+  const refsProc = runGitSync(
+    [
+      "for-each-ref",
+      "--format=%(refname:short)\t%(objectname)\t%(upstream:short)\t%(upstream:track)",
+      "refs/heads",
+    ],
+    gitBaseOpts
+  );
 
-        const isUpstreamGone = upstreamTrack.includes("[gone]");
-        const isIntegratedWhenGone =
-          isUpstreamGone &&
-          isBranchIntegratedIntoPrimary(
-            mainRepoRoot,
-            branchName,
-            mergedIntoPrimary,
-            primaryTargets
-          );
-        const isMerged =
-          mergedIntoPrimary.has(branchName) &&
-          Boolean(primaryBranchSha) &&
-          (Boolean(upstreamShort) ||
-            (sha !== primaryBranchSha && hasBranchCommitActivity(commonGitDir, branchName)));
+  const primaryTargets = resolvePrimaryTargetTrees(mainRepoRoot, primaryBranch);
 
-        const wtInfo = linkedWorktreeByBranch.get(branchName);
-        if (wtInfo) {
-          if (!isIntegratedWhenGone) {
-            continue;
-          }
-          if (!isWorktreeCleanAndIdle(wtInfo.wtPath, wtInfo.locked, isCoolingDown)) {
-            continue;
-          }
-          if (!dryRun) {
-            const rmWt = spawnSync("git", ["worktree", "remove", wtInfo.wtPath], {
-              cwd: mainRepoRoot,
-              encoding: "utf8",
-              timeout: 5000,
-              env: { ...process.env, HARNESS_CLEAN_WORKTREES_ACTIVE: "1" },
-            });
-            if (rmWt.status !== 0) {
-              continue;
-            }
-          }
-          activeWorktreePaths.delete(path.resolve(wtInfo.wtPath));
-          activeWorktreePaths.delete(safeRealpath(wtInfo.wtPath));
-          recordPruned(path.basename(wtInfo.wtPath));
-          recordGhostDir(wtInfo.wtPath);
-          removeEmptyParentContainer(wtInfo.wtPath, mainRepoRoot, dryRun);
+  if (refsProc.status === 0 && refsProc.stdout) {
+    const branchRecords = [];
+    let primaryBranchSha = null;
+    for (const rawLine of refsProc.stdout.split("\n")) {
+      if (!rawLine.trim()) continue;
+      const [branchName = "", sha = "", upstreamShort = "", upstreamTrack = ""] =
+        rawLine.split("\t");
+      if (!branchName) continue;
+      if (branchName === primaryBranch) {
+        primaryBranchSha = sha;
+      }
+      branchRecords.push({ branchName, sha, upstreamShort, upstreamTrack });
+    }
 
-          if (!dryRun) {
-            const delBr = spawnSync("git", ["branch", "-D", branchName], {
-              cwd: mainRepoRoot,
-              encoding: "utf8",
-              timeout: 5000,
-              env: { ...process.env, HARNESS_CLEAN_WORKTREES_ACTIVE: "1" },
-            });
-            if (delBr.status === 0) {
-              recordPrunedBranch(branchName);
-            }
-          } else {
-            recordPrunedBranch(branchName);
-          }
+    for (const { branchName, sha, upstreamShort, upstreamTrack } of branchRecords) {
+      if (protectedBranches.has(branchName)) continue;
+
+      const isUpstreamGone = upstreamTrack.includes("[gone]");
+      const isIntegratedWhenGone =
+        isUpstreamGone &&
+        isBranchIntegratedIntoPrimary(
+          mainRepoRoot,
+          branchName,
+          mergedIntoPrimary,
+          primaryTargets
+        );
+      const isMerged =
+        mergedIntoPrimary.has(branchName) &&
+        Boolean(primaryBranchSha) &&
+        (Boolean(upstreamShort) ||
+          (sha !== primaryBranchSha && hasBranchCommitActivity(commonGitDir, branchName)));
+
+      const wtInfo = linkedWorktreeByBranch.get(branchName);
+      if (wtInfo) {
+        if (!isIntegratedWhenGone) {
           continue;
         }
+        if (!isWorktreeCleanAndIdle(wtInfo.wtPath, wtInfo.locked, isCoolingDown)) {
+          continue;
+        }
+        if (!dryRun) {
+          const rmWt = runGitSync(["worktree", "remove", wtInfo.wtPath], gitCleanupOpts);
+          if (rmWt.status !== 0) {
+            continue;
+          }
+        }
+        activeWorktreePaths.delete(path.resolve(wtInfo.wtPath));
+        activeWorktreePaths.delete(safeRealpath(wtInfo.wtPath));
+        recordPruned(path.basename(wtInfo.wtPath));
+        recordGhostDir(wtInfo.wtPath);
+        removeEmptyParentContainer(wtInfo.wtPath, mainRepoRoot, dryRun);
 
-        if (isIntegratedWhenGone || isMerged) {
-          const deleteFlag = isIntegratedWhenGone ? "-D" : "-d";
-          if (!dryRun) {
-            const delBr = spawnSync("git", ["branch", deleteFlag, branchName], {
-              cwd: mainRepoRoot,
-              encoding: "utf8",
-              timeout: 5000,
-              env: { ...process.env, HARNESS_CLEAN_WORKTREES_ACTIVE: "1" },
-            });
-            if (delBr.status === 0) {
-              recordPrunedBranch(branchName);
-            }
-          } else {
+        if (!dryRun) {
+          const delBr = runGitSync(["branch", "-D", branchName], gitCleanupOpts);
+          if (delBr.status === 0) {
             recordPrunedBranch(branchName);
           }
+        } else {
+          recordPrunedBranch(branchName);
+        }
+        continue;
+      }
+
+      if (isIntegratedWhenGone || isMerged) {
+        const deleteFlag = isIntegratedWhenGone ? "-D" : "-d";
+        if (!dryRun) {
+          const delBr = runGitSync(["branch", deleteFlag, branchName], gitCleanupOpts);
+          if (delBr.status === 0) {
+            recordPrunedBranch(branchName);
+          }
+        } else {
+          recordPrunedBranch(branchName);
         }
       }
     }
-  } catch {
-    // Ignore transient git branch inspection errors
   }
 
   // Reconcile stale worktree entries across all declaratively configured Agent project registries
@@ -1182,133 +1221,143 @@ export function cleanWorktrees(targetRoot = process.cwd(), options = {}) {
     for (const fileName of fs.readdirSync(projectsConfigDir)) {
       if (!fileName.endsWith(".json")) continue;
       const jsonPath = path.join(projectsConfigDir, fileName);
+      let projectObj = null;
       try {
         if (!fs.statSync(jsonPath).isFile()) continue;
-        const rawJson = fs.readFileSync(jsonPath, "utf8");
-        const projectObj = JSON.parse(rawJson);
-        const resources = projectObj?.projectResources?.resources;
-        if (!Array.isArray(resources)) continue;
+        projectObj = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
+      } catch (err) {
+        if (!(err instanceof SyntaxError) && !isOperationalFsError(err)) throw err;
+        continue;
+      }
+      const resources = projectObj?.projectResources?.resources;
+      if (!Array.isArray(resources)) continue;
 
-        let matchesMainRepo = false;
-        let modified = false;
+      let matchesMainRepo = false;
+      let modified = false;
 
-        for (const res of resources) {
-          const folderUri = res?.gitFolder?.folderUri || res?.folderUri;
-          const folderPath = uriToFsPath(folderUri);
-          if (!folderPath) continue;
-          if (
-            path.resolve(folderPath) === path.resolve(mainRepoRoot) ||
-            safeRealpath(folderPath) === mainRepoReal
-          ) {
-            matchesMainRepo = true;
-          }
+      for (const res of resources) {
+        const folderUri = res?.gitFolder?.folderUri || res?.folderUri;
+        const folderPath = uriToFsPath(folderUri);
+        if (!folderPath) continue;
+        if (
+          path.resolve(folderPath) === path.resolve(mainRepoRoot) ||
+          safeRealpath(folderPath) === mainRepoReal
+        ) {
+          matchesMainRepo = true;
         }
+      }
 
-        if (!matchesMainRepo) continue;
+      if (!matchesMainRepo) continue;
 
-        const envList = projectObj?.environments?.environments;
-        if (Array.isArray(envList)) {
-          const keptEnvs = [];
-          for (const env of envList) {
-            const envResources = env?.resources?.resources;
-            const envPaths = Array.isArray(envResources)
-              ? envResources
-                  .map((r) => uriToFsPath(r?.folderUri || r?.gitFolder?.folderUri))
-                  .filter(Boolean)
-              : [];
+      const envList = projectObj?.environments?.environments;
+      if (Array.isArray(envList)) {
+        const keptEnvs = [];
+        for (const env of envList) {
+          const envResources = env?.resources?.resources;
+          const envPaths = Array.isArray(envResources)
+            ? envResources
+                .map((r) => uriToFsPath(r?.folderUri || r?.gitFolder?.folderUri))
+                .filter(Boolean)
+            : [];
 
-            const isActive =
-              envPaths.length > 0 &&
-              envPaths.some((p) => {
-                const resolvedP = path.resolve(p);
-                const realP = safeRealpath(p);
-                return (
-                  fs.existsSync(resolvedP) &&
-                  (hasValidWorktreeGitLink(resolvedP) ||
-                    isCoolingDown(resolvedP, { requireExplicitOrNonEmpty: true })) &&
-                  (activeWorktreePaths.has(resolvedP) || activeWorktreePaths.has(realP))
-                );
-              });
+          const isActive =
+            envPaths.length > 0 &&
+            envPaths.some((p) => {
+              const resolvedP = path.resolve(p);
+              const realP = safeRealpath(p);
+              return (
+                fs.existsSync(resolvedP) &&
+                (hasValidWorktreeGitLink(resolvedP) ||
+                  isCoolingDown(resolvedP, { requireExplicitOrNonEmpty: true })) &&
+                (activeWorktreePaths.has(resolvedP) || activeWorktreePaths.has(realP))
+              );
+            });
 
-            if (isActive) {
-              keptEnvs.push(env);
-            } else {
-              for (const p of envPaths) {
-                if (
-                  fs.existsSync(p) &&
-                  path.resolve(p) !== path.resolve(mainRepoRoot) &&
-                  isInsideWorktreeContainers(p, worktreeContainerDirs, mainRepoRoot) &&
-                  !hasValidWorktreeGitLink(p) &&
-                  !isCoolingDown(p, { requireExplicitOrNonEmpty: true })
-                ) {
-                  if (!dryRun) {
-                    fs.rmSync(p, { recursive: true, force: true });
-                  }
-                  recordGhostDir(p);
-                  removeEmptyParentContainer(p, mainRepoRoot, dryRun);
-                }
-              }
-              const staleName =
-                env?.name || (envPaths[0] ? path.basename(envPaths[0]) : "stale-env");
-              recordPruned(staleName);
+          if (isActive) {
+            keptEnvs.push(env);
+          } else {
+            for (const p of envPaths) {
               if (
-                !dryRun &&
-                staleName &&
-                staleName !== "main" &&
-                staleName !== "master" &&
-                staleName !== mainBranch &&
-                gitBranchExists(commonGitDir, staleName)
+                fs.existsSync(p) &&
+                path.resolve(p) !== path.resolve(mainRepoRoot) &&
+                isInsideWorktreeContainers(p, worktreeContainerDirs, mainRepoRoot) &&
+                !hasValidWorktreeGitLink(p) &&
+                !isCoolingDown(p, { requireExplicitOrNonEmpty: true })
               ) {
-                spawnSync("git", ["branch", "-d", staleName], {
-                  cwd: mainRepoRoot,
-                  encoding: "utf8",
-                  timeout: 5000,
-                  env: { ...process.env, HARNESS_CLEAN_WORKTREES_ACTIVE: "1" },
-                });
+                if (!dryRun) {
+                  try {
+                    fs.rmSync(p, { recursive: true, force: true });
+                  } catch (err) {
+                    if (!isOperationalFsError(err)) throw err;
+                    continue;
+                  }
+                }
+                recordGhostDir(p);
+                removeEmptyParentContainer(p, mainRepoRoot, dryRun);
               }
-              modified = true;
             }
-          }
-
-          if (keptEnvs.length !== envList.length) {
-            if (keptEnvs.length === 0) {
-              delete projectObj.environments;
-            } else {
-              projectObj.environments.environments = keptEnvs;
+            const staleName =
+              env?.name || (envPaths[0] ? path.basename(envPaths[0]) : "stale-env");
+            recordPruned(staleName);
+            if (
+              !dryRun &&
+              staleName &&
+              staleName !== "main" &&
+              staleName !== "master" &&
+              staleName !== mainBranch &&
+              gitBranchExists(commonGitDir, staleName)
+            ) {
+              runGitSync(["branch", "-d", staleName], gitCleanupOpts);
             }
             modified = true;
           }
         }
 
-        for (const res of resources) {
-          const folderUri = res?.gitFolder?.folderUri || res?.folderUri;
-          const folderPath = uriToFsPath(folderUri);
-          if (!folderPath) continue;
+        if (keptEnvs.length !== envList.length) {
+          if (keptEnvs.length === 0) {
+            delete projectObj.environments;
+          } else {
+            projectObj.environments.environments = keptEnvs;
+          }
+          modified = true;
+        }
+      }
+
+      for (const res of resources) {
+        const folderUri = res?.gitFolder?.folderUri || res?.folderUri;
+        const folderPath = uriToFsPath(folderUri);
+        if (!folderPath) continue;
+        if (
+          path.resolve(folderPath) === path.resolve(mainRepoRoot) ||
+          safeRealpath(folderPath) === mainRepoReal
+        ) {
+          const defaultBranch = res?.gitFolder?.defaultBranch;
           if (
-            path.resolve(folderPath) === path.resolve(mainRepoRoot) ||
-            safeRealpath(folderPath) === mainRepoReal
+            defaultBranch &&
+            !gitBranchExists(commonGitDir, defaultBranch) &&
+            mainBranch &&
+            gitBranchExists(commonGitDir, mainBranch)
           ) {
-            const defaultBranch = res?.gitFolder?.defaultBranch;
-            if (
-              defaultBranch &&
-              !gitBranchExists(commonGitDir, defaultBranch) &&
-              mainBranch &&
-              gitBranchExists(commonGitDir, mainBranch)
-            ) {
-              res.gitFolder.defaultBranch = mainBranch;
-              modified = true;
-            }
+            res.gitFolder.defaultBranch = mainBranch;
+            modified = true;
           }
         }
+      }
 
-        if (modified && !dryRun) {
-          const serialized = JSON.stringify(projectObj, null, 2) + "\n";
-          const tmpPath = `${jsonPath}.tmp.${process.pid}`;
+      if (modified && !dryRun) {
+        const serialized = JSON.stringify(projectObj, null, 2) + "\n";
+        const tmpPath = `${jsonPath}.tmp.${process.pid}`;
+        try {
           fs.writeFileSync(tmpPath, serialized, "utf8");
           fs.renameSync(tmpPath, jsonPath);
+        } catch (err) {
+          if (!isOperationalFsError(err)) throw err;
+          try {
+            fs.rmSync(tmpPath, { force: true });
+          } catch (cleanupErr) {
+            if (!isOperationalFsError(cleanupErr)) throw cleanupErr;
+          }
         }
-      } catch {
-        // Ignore malformed or concurrent project JSON files
       }
     }
   }

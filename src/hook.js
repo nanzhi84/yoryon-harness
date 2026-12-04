@@ -56,21 +56,23 @@ export function resolveGitHooksDir(targetRoot = process.cwd()) {
   if (!fs.existsSync(dotGit)) {
     return null;
   }
+  const spawnOpts = {
+    cwd: targetRoot,
+    encoding: "utf8",
+    timeout: 5000,
+    env: {
+      ...process.env,
+      GIT_CEILING_DIRECTORIES: path.dirname(path.resolve(targetRoot)),
+    },
+  };
+  let proc = null;
   try {
-    const proc = spawnSync("git", ["rev-parse", "--git-path", "hooks"], {
-      cwd: targetRoot,
-      encoding: "utf8",
-      timeout: 5000,
-      env: {
-        ...process.env,
-        GIT_CEILING_DIRECTORIES: path.dirname(path.resolve(targetRoot)),
-      },
-    });
-    if (proc.status === 0 && proc.stdout && proc.stdout.trim()) {
-      return path.resolve(targetRoot, proc.stdout.trim());
-    }
-  } catch {
-    // Fallback below
+    proc = spawnSync("git", ["rev-parse", "--git-path", "hooks"], spawnOpts);
+  } catch (err) {
+    if (err instanceof ReferenceError || err instanceof TypeError) throw err;
+  }
+  if (proc && proc.status === 0 && proc.stdout && proc.stdout.trim()) {
+    return path.resolve(targetRoot, proc.stdout.trim());
   }
   const commonGitDir = resolveGitCommonDir(targetRoot);
   return commonGitDir ? path.join(commonGitDir, "hooks") : null;
@@ -378,17 +380,18 @@ export async function runHook(
 
   // PROP-02: If protected matrices were tampered with, automatically revert immutable cells from HEAD
   if (diagnostics.some((d) => d.code === "MTX001")) {
+    let restoredFiles = [];
     try {
-      const { restoredFiles } = restoreProtectedMatrices(targetRoot);
-      if (restoredFiles.length > 0) {
-        for (const d of diagnostics) {
-          if (d.code === "MTX001") {
-            d.message += " [Auto-reverted immutable cell(s) from HEAD]";
-          }
+      ({ restoredFiles } = restoreProtectedMatrices(targetRoot));
+    } catch (err) {
+      if (err instanceof ReferenceError || err instanceof TypeError) throw err;
+    }
+    if (restoredFiles.length > 0) {
+      for (const d of diagnostics) {
+        if (d.code === "MTX001") {
+          d.message += " [Auto-reverted immutable cell(s) from HEAD]";
         }
       }
-    } catch {
-      // Ignore auto-revert failure
     }
   }
 

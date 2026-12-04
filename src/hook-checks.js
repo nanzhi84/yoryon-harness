@@ -68,16 +68,22 @@ function runToolAsync(bin, args, { cwd, env, timeoutMs = 25000 }) {
   });
 }
 
+function parseJsonOutput(rawText) {
+  if (!rawText) return null;
+  try {
+    return JSON.parse(rawText);
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    return null;
+  }
+}
+
 function toRepoRelativePath(targetRoot, rawFile) {
   const fileStr = String(rawFile || "");
-  if (!fileStr) return "";
-  try {
-    const candidateRel = path.relative(targetRoot, path.resolve(targetRoot, fileStr));
-    if (!candidateRel.startsWith("..")) {
-      return candidateRel.split(path.sep).join("/");
-    }
-  } catch {
-    // Fall back to rawFile
+  if (!fileStr || typeof targetRoot !== "string" || !targetRoot) return fileStr;
+  const candidateRel = path.relative(targetRoot, path.resolve(targetRoot, fileStr));
+  if (!candidateRel.startsWith("..")) {
+    return candidateRel.split(path.sep).join("/");
   }
   return fileStr;
 }
@@ -147,54 +153,50 @@ export async function checkStaticTypes(targetRoot = process.cwd(), options = {})
             const localIssues = [];
             let errCnt = 0;
             let warnCnt = 0;
-            try {
-              const proc = await runToolAsync(pyrightCmd[0], pyrightCmd[1], {
-                cwd: targetRoot,
-                env: childEnv,
-                timeoutMs: 25000,
-              });
-              if (proc.stdout) {
-                const report = JSON.parse(proc.stdout);
-                const diagnostics = Array.isArray(report.generalDiagnostics)
-                  ? report.generalDiagnostics
-                  : [];
-                const pyrightIssues = diagnostics.filter(
-                  (d) =>
-                    d &&
-                    typeof d === "object" &&
-                    (d.severity === "error" || d.severity === "warning")
-                );
-                const summary =
-                  report.summary && typeof report.summary === "object"
-                    ? report.summary
-                    : {};
-                errCnt += Number(summary.errorCount || 0);
-                warnCnt += Number(summary.warningCount || 0);
+            const proc = await runToolAsync(pyrightCmd[0], pyrightCmd[1], {
+              cwd: targetRoot,
+              env: childEnv,
+              timeoutMs: 25000,
+            });
+            const report = parseJsonOutput(proc.stdout);
+            if (report && typeof report === "object") {
+              const diagnostics = Array.isArray(report.generalDiagnostics)
+                ? report.generalDiagnostics
+                : [];
+              const pyrightIssues = diagnostics.filter(
+                (d) =>
+                  d &&
+                  typeof d === "object" &&
+                  (d.severity === "error" || d.severity === "warning")
+              );
+              const summary =
+                report.summary && typeof report.summary === "object"
+                  ? report.summary
+                  : {};
+              errCnt += Number(summary.errorCount || 0);
+              warnCnt += Number(summary.warningCount || 0);
 
-                for (const d of pyrightIssues.slice(0, 30)) {
-                  const relPath = toRepoRelativePath(targetRoot, d.file);
-                  const start =
-                    d.range && typeof d.range === "object" && d.range.start
-                      ? d.range.start
-                      : {};
-                  const lineNo = Number(start.line ?? 0) + 1;
-                  const colNo = Number(start.character ?? 0) + 1;
-                  const severity = String(d.severity || "warning");
-                  const rule = String(d.rule || "");
-                  const ruleSuffix = rule ? ` (${rule})` : "";
-                  const msg = String(d.message || "").replace(/\r?\n/g, " ");
-                  localIssues.push(
-                    `- [pyright] ${relPath}:${lineNo}:${colNo} [${severity}]${ruleSuffix} ${msg}`
-                  );
-                }
-                if (pyrightIssues.length > 30) {
-                  localIssues.push(
-                    `... 以及其余 ${pyrightIssues.length - 30} 处 pyright 诊断，请运行 \`uv run pyright\` 查看完整列表。`
-                  );
-                }
+              for (const d of pyrightIssues.slice(0, 30)) {
+                const relPath = toRepoRelativePath(targetRoot, d.file);
+                const start =
+                  d.range && typeof d.range === "object" && d.range.start
+                    ? d.range.start
+                    : {};
+                const lineNo = Number(start.line ?? 0) + 1;
+                const colNo = Number(start.character ?? 0) + 1;
+                const severity = String(d.severity || "warning");
+                const rule = String(d.rule || "");
+                const ruleSuffix = rule ? ` (${rule})` : "";
+                const msg = String(d.message || "").replace(/\r?\n/g, " ");
+                localIssues.push(
+                  `- [pyright] ${relPath}:${lineNo}:${colNo} [${severity}]${ruleSuffix} ${msg}`
+                );
               }
-            } catch {
-              // Ignore if pyright fails to output JSON
+              if (pyrightIssues.length > 30) {
+                localIssues.push(
+                  `... 以及其余 ${pyrightIssues.length - 30} 处 pyright 诊断，请运行 \`uv run pyright\` 查看完整列表。`
+                );
+              }
             }
             return { issues: localIssues, errorCount: errCnt, warningCount: warnCnt };
           })()
@@ -208,42 +210,37 @@ export async function checkStaticTypes(targetRoot = process.cwd(), options = {})
             const localIssues = [];
             let errCnt = 0;
             let warnCnt = 0;
-            try {
-              const procPf = await runToolAsync(
-                pyreflyBin,
-                ["check", "--min-severity=warn", "--output-format=json"],
-                {
-                  cwd: targetRoot,
-                  env: childEnv,
-                  timeoutMs: 15000,
-                }
-              );
-              if (procPf.stdout) {
-                const pfReport = JSON.parse(procPf.stdout);
-                const pfErrors =
-                  pfReport && Array.isArray(pfReport.errors) ? pfReport.errors : [];
-                for (const item of pfErrors.slice(0, 20)) {
-                  if (!item || typeof item !== "object") continue;
-                  const sev = String(item.severity || "warn").toLowerCase();
-                  if (sev === "error") {
-                    errCnt += 1;
-                  } else {
-                    warnCnt += 1;
-                  }
-                  const pathStr = String(item.path || "");
-                  const lineNo = Number(item.line || 1);
-                  const colNo = Number(item.column || 1);
-                  const name = String(item.name || "");
-                  const desc = String(
-                    item.concise_description || item.description || ""
-                  );
-                  localIssues.push(
-                    `- [pyrefly] ${pathStr}:${lineNo}:${colNo} [${sev}] (${name}) ${desc}`
-                  );
-                }
+            const procPf = await runToolAsync(
+              pyreflyBin,
+              ["check", "--min-severity=warn", "--output-format=json"],
+              {
+                cwd: targetRoot,
+                env: childEnv,
+                timeoutMs: 15000,
               }
-            } catch {
-              // Ignore if pyrefly execution fails to return JSON
+            );
+            const pfReport = parseJsonOutput(procPf.stdout);
+            if (pfReport && typeof pfReport === "object") {
+              const pfErrors = Array.isArray(pfReport.errors) ? pfReport.errors : [];
+              for (const item of pfErrors.slice(0, 20)) {
+                if (!item || typeof item !== "object") continue;
+                const sev = String(item.severity || "warn").toLowerCase();
+                if (sev === "error") {
+                  errCnt += 1;
+                } else {
+                  warnCnt += 1;
+                }
+                const pathStr = String(item.path || "");
+                const lineNo = Number(item.line || 1);
+                const colNo = Number(item.column || 1);
+                const name = String(item.name || "");
+                const desc = String(
+                  item.concise_description || item.description || ""
+                );
+                localIssues.push(
+                  `- [pyrefly] ${pathStr}:${lineNo}:${colNo} [${sev}] (${name}) ${desc}`
+                );
+              }
             }
             return { issues: localIssues, errorCount: errCnt, warningCount: warnCnt };
           })()
@@ -274,35 +271,29 @@ export async function checkStaticTypes(targetRoot = process.cwd(), options = {})
           (async () => {
             const localIssues = [];
             let errCnt = 0;
-            try {
-              const procRuff = await runToolAsync(ruffBin, ruffCheckArgs, {
-                cwd: targetRoot,
-                env: childEnv,
-                timeoutMs: 15000,
-              });
-              if (procRuff.stdout) {
-                const ruffReport = JSON.parse(procRuff.stdout);
-                const ruffItems = Array.isArray(ruffReport) ? ruffReport : [];
-                for (const item of ruffItems.slice(0, 30)) {
-                  if (!item || typeof item !== "object") continue;
-                  errCnt += 1;
-                  const relPath = toRepoRelativePath(targetRoot, item.filename);
-                  const loc =
-                    item.location && typeof item.location === "object"
-                      ? item.location
-                      : {};
-                  const lineNo = Number(loc.row || 1);
-                  const colNo = Number(loc.column || 1);
-                  const code = String(item.code || "");
-                  const codeSuffix = code ? ` (${code})` : "";
-                  const msg = String(item.message || "").replace(/\r?\n/g, " ");
-                  localIssues.push(
-                    `- [ruff] ${relPath}:${lineNo}:${colNo} [error]${codeSuffix} ${msg}`
-                  );
-                }
-              }
-            } catch {
-              // Ignore if ruff execution fails to return JSON
+            const procRuff = await runToolAsync(ruffBin, ruffCheckArgs, {
+              cwd: targetRoot,
+              env: childEnv,
+              timeoutMs: 15000,
+            });
+            const ruffReport = parseJsonOutput(procRuff.stdout);
+            const ruffItems = Array.isArray(ruffReport) ? ruffReport : [];
+            for (const item of ruffItems.slice(0, 30)) {
+              if (!item || typeof item !== "object") continue;
+              errCnt += 1;
+              const relPath = toRepoRelativePath(targetRoot, item.filename);
+              const loc =
+                item.location && typeof item.location === "object"
+                  ? item.location
+                  : {};
+              const lineNo = Number(loc.row || 1);
+              const colNo = Number(loc.column || 1);
+              const code = String(item.code || "");
+              const codeSuffix = code ? ` (${code})` : "";
+              const msg = String(item.message || "").replace(/\r?\n/g, " ");
+              localIssues.push(
+                `- [ruff] ${relPath}:${lineNo}:${colNo} [error]${codeSuffix} ${msg}`
+              );
             }
             return { issues: localIssues, errorCount: errCnt, warningCount: 0 };
           })()
@@ -315,35 +306,31 @@ export async function checkStaticTypes(targetRoot = process.cwd(), options = {})
             (async () => {
               const localIssues = [];
               let errCnt = 0;
-              try {
-                const procRuffFmt = await runToolAsync(
-                  ruffBin,
-                  ["format", "--check", ...fmtTargets],
-                  {
-                    cwd: targetRoot,
-                    env: childEnv,
-                    timeoutMs: 15000,
-                  }
-                );
-                if (procRuffFmt.status !== 0) {
-                  const combinedOut = `${procRuffFmt.stdout || ""}\n${procRuffFmt.stderr || ""}`;
-                  const reformatMatches = [];
-                  for (const line of combinedOut.split(/\r?\n/)) {
-                    const m = line.match(/^Would reformat:\s*(.+)$/i);
-                    if (m && m[1]) {
-                      reformatMatches.push(m[1].trim());
-                    }
-                  }
-                  const targets = reformatMatches.length > 0 ? reformatMatches : fmtTargets;
-                  for (const unformattedFile of targets.slice(0, 30)) {
-                    errCnt += 1;
-                    localIssues.push(
-                      `- [ruff-format] ${unformattedFile}:1:1 [error] File is not formatted; run \`ruff format ${unformattedFile}\`.`
-                    );
+              const procRuffFmt = await runToolAsync(
+                ruffBin,
+                ["format", "--check", ...fmtTargets],
+                {
+                  cwd: targetRoot,
+                  env: childEnv,
+                  timeoutMs: 15000,
+                }
+              );
+              if (procRuffFmt.status !== 0) {
+                const combinedOut = `${procRuffFmt.stdout || ""}\n${procRuffFmt.stderr || ""}`;
+                const reformatMatches = [];
+                for (const line of combinedOut.split(/\r?\n/)) {
+                  const m = line.match(/^Would reformat:\s*(.+)$/i);
+                  if (m && m[1]) {
+                    reformatMatches.push(m[1].trim());
                   }
                 }
-              } catch {
-                // Ignore ruff format invocation errors
+                const targets = reformatMatches.length > 0 ? reformatMatches : fmtTargets;
+                for (const unformattedFile of targets.slice(0, 30)) {
+                  errCnt += 1;
+                  localIssues.push(
+                    `- [ruff-format] ${unformattedFile}:1:1 [error] File is not formatted; run \`ruff format ${unformattedFile}\`.`
+                  );
+                }
               }
               return { issues: localIssues, errorCount: errCnt, warningCount: 0 };
             })()
@@ -394,44 +381,38 @@ export async function checkStaticTypes(targetRoot = process.cwd(), options = {})
             const localIssues = [];
             let errCnt = 0;
             let warnCnt = 0;
-            try {
-              const procEslint = await runToolAsync(eslintBin, eslintArgs, {
-                cwd: targetRoot,
-                env: childEnv,
-                timeoutMs: 25000,
-              });
-              if (procEslint.stdout) {
-                const eslintReport = JSON.parse(procEslint.stdout);
-                const filesList = Array.isArray(eslintReport) ? eslintReport : [];
-                for (const fileEntry of filesList) {
-                  if (!fileEntry || typeof fileEntry !== "object") continue;
-                  const relPath = toRepoRelativePath(targetRoot, fileEntry.filePath);
-                  const messages = Array.isArray(fileEntry.messages)
-                    ? fileEntry.messages
-                    : [];
-                  for (const m of messages.slice(0, 30)) {
-                    if (!m || typeof m !== "object") continue;
-                    const sevNum = Number(m.severity || 1);
-                    if (sevNum < 1) continue;
-                    const sev = sevNum >= 2 ? "error" : "warning";
-                    if (sev === "error") {
-                      errCnt += 1;
-                    } else {
-                      warnCnt += 1;
-                    }
-                    const lineNo = Number(m.line || 1);
-                    const colNo = Number(m.column || 1);
-                    const ruleId = String(m.ruleId || "");
-                    const ruleSuffix = ruleId ? ` (${ruleId})` : "";
-                    const msg = String(m.message || "").replace(/\r?\n/g, " ");
-                    localIssues.push(
-                      `- [eslint] ${relPath}:${lineNo}:${colNo} [${sev}]${ruleSuffix} ${msg}`
-                    );
-                  }
+            const procEslint = await runToolAsync(eslintBin, eslintArgs, {
+              cwd: targetRoot,
+              env: childEnv,
+              timeoutMs: 25000,
+            });
+            const eslintReport = parseJsonOutput(procEslint.stdout);
+            const filesList = Array.isArray(eslintReport) ? eslintReport : [];
+            for (const fileEntry of filesList) {
+              if (!fileEntry || typeof fileEntry !== "object") continue;
+              const relPath = toRepoRelativePath(targetRoot, fileEntry.filePath);
+              const messages = Array.isArray(fileEntry.messages)
+                ? fileEntry.messages
+                : [];
+              for (const m of messages.slice(0, 30)) {
+                if (!m || typeof m !== "object") continue;
+                const sevNum = Number(m.severity || 1);
+                if (sevNum < 1) continue;
+                const sev = sevNum >= 2 ? "error" : "warning";
+                if (sev === "error") {
+                  errCnt += 1;
+                } else {
+                  warnCnt += 1;
                 }
+                const lineNo = Number(m.line || 1);
+                const colNo = Number(m.column || 1);
+                const ruleId = String(m.ruleId || "");
+                const ruleSuffix = ruleId ? ` (${ruleId})` : "";
+                const msg = String(m.message || "").replace(/\r?\n/g, " ");
+                localIssues.push(
+                  `- [eslint] ${relPath}:${lineNo}:${colNo} [${sev}]${ruleSuffix} ${msg}`
+                );
               }
-            } catch {
-              // Ignore if eslint execution fails to return JSON
             }
             return { issues: localIssues, errorCount: errCnt, warningCount: warnCnt };
           })()
@@ -456,14 +437,17 @@ export async function checkStaticTypes(targetRoot = process.cwd(), options = {})
   let hasPrettierConfig = prettierConfigFiles.some((f) =>
     fs.existsSync(path.join(targetRoot, f))
   );
-  if (!hasPrettierConfig && fs.existsSync(path.join(targetRoot, "package.json"))) {
+  const pkgPath = path.join(targetRoot, "package.json");
+  if (!hasPrettierConfig && fs.existsSync(pkgPath)) {
+    let rawPkg = "";
     try {
-      const pkg = JSON.parse(fs.readFileSync(path.join(targetRoot, "package.json"), "utf8"));
-      if (pkg && typeof pkg === "object" && pkg.prettier) {
-        hasPrettierConfig = true;
-      }
-    } catch {
-      // Ignore malformed package.json
+      rawPkg = fs.readFileSync(pkgPath, "utf8");
+    } catch (err) {
+      if (err instanceof ReferenceError || err instanceof TypeError || !err?.code) throw err;
+    }
+    const pkg = parseJsonOutput(rawPkg);
+    if (pkg && typeof pkg === "object" && pkg.prettier) {
+      hasPrettierConfig = true;
     }
   }
   if (hasPrettierConfig) {
@@ -489,45 +473,41 @@ export async function checkStaticTypes(targetRoot = process.cwd(), options = {})
           (async () => {
             const localIssues = [];
             let errCnt = 0;
-            try {
-              const procPrettier = await runToolAsync(
-                prettierBin,
-                ["--check", ...prettierTargets],
-                {
-                  cwd: targetRoot,
-                  env: childEnv,
-                  timeoutMs: 15000,
-                }
-              );
-              if (procPrettier.status !== 0) {
-                const out = `${procPrettier.stdout || ""}\n${procPrettier.stderr || ""}`;
-                let matchedAny = false;
-                for (const line of out.split(/\r?\n/)) {
-                  const warnMatch = line.match(/^\[warn\]\s+(.+)$/);
-                  if (
-                    warnMatch &&
-                    warnMatch[1] &&
-                    !warnMatch[1].startsWith("Code style issues")
-                  ) {
-                    const fileStr = warnMatch[1].trim();
-                    matchedAny = true;
-                    errCnt += 1;
-                    localIssues.push(
-                      `- [prettier] ${fileStr}:1:1 [error] File is not formatted; run \`prettier --write ${fileStr}\`.`
-                    );
-                  }
-                }
-                if (!matchedAny) {
-                  for (const f of prettierTargets.slice(0, 30)) {
-                    errCnt += 1;
-                    localIssues.push(
-                      `- [prettier] ${f}:1:1 [error] File is not formatted; run \`prettier --write ${f}\`.`
-                    );
-                  }
+            const procPrettier = await runToolAsync(
+              prettierBin,
+              ["--check", ...prettierTargets],
+              {
+                cwd: targetRoot,
+                env: childEnv,
+                timeoutMs: 15000,
+              }
+            );
+            if (procPrettier.status !== 0) {
+              const out = `${procPrettier.stdout || ""}\n${procPrettier.stderr || ""}`;
+              let matchedAny = false;
+              for (const line of out.split(/\r?\n/)) {
+                const warnMatch = line.match(/^\[warn\]\s+(.+)$/);
+                if (
+                  warnMatch &&
+                  warnMatch[1] &&
+                  !warnMatch[1].startsWith("Code style issues")
+                ) {
+                  const fileStr = warnMatch[1].trim();
+                  matchedAny = true;
+                  errCnt += 1;
+                  localIssues.push(
+                    `- [prettier] ${fileStr}:1:1 [error] File is not formatted; run \`prettier --write ${fileStr}\`.`
+                  );
                 }
               }
-            } catch {
-              // Ignore prettier execution failure
+              if (!matchedAny) {
+                for (const f of prettierTargets.slice(0, 30)) {
+                  errCnt += 1;
+                  localIssues.push(
+                    `- [prettier] ${f}:1:1 [error] File is not formatted; run \`prettier --write ${f}\`.`
+                  );
+                }
+              }
             }
             return { issues: localIssues, errorCount: errCnt, warningCount: 0 };
           })()
@@ -552,35 +532,31 @@ export async function checkStaticTypes(targetRoot = process.cwd(), options = {})
             const localIssues = [];
             let errCnt = 0;
             let warnCnt = 0;
-            try {
-              const procTsc = await runToolAsync(
-                tscBin,
-                ["--noEmit", "--pretty", "false"],
-                {
-                  cwd: targetRoot,
-                  env: childEnv,
-                  timeoutMs: 25000,
-                }
-              );
-              const out = `${procTsc.stdout || ""}\n${procTsc.stderr || ""}`;
-              for (const line of out.split(/\r?\n/)) {
-                const m = line.match(
-                  /^(.+?)\((\d+),(\d+)\):\s+(error|warning)\s+(TS\d+):\s+(.+)$/
-                );
-                if (m) {
-                  const [, fileStr, lineNo, colNo, sev, code, msg] = m;
-                  if (sev === "error") {
-                    errCnt += 1;
-                  } else {
-                    warnCnt += 1;
-                  }
-                  localIssues.push(
-                    `- [tsc] ${fileStr}:${lineNo}:${colNo} [${sev}] (${code}) ${msg}`
-                  );
-                }
+            const procTsc = await runToolAsync(
+              tscBin,
+              ["--noEmit", "--pretty", "false"],
+              {
+                cwd: targetRoot,
+                env: childEnv,
+                timeoutMs: 25000,
               }
-            } catch {
-              // Ignore transient tsc execution failure
+            );
+            const out = `${procTsc.stdout || ""}\n${procTsc.stderr || ""}`;
+            for (const line of out.split(/\r?\n/)) {
+              const m = line.match(
+                /^(.+?)\((\d+),(\d+)\):\s+(error|warning)\s+(TS\d+):\s+(.+)$/
+              );
+              if (m) {
+                const [, fileStr, lineNo, colNo, sev, code, msg] = m;
+                if (sev === "error") {
+                  errCnt += 1;
+                } else {
+                  warnCnt += 1;
+                }
+                localIssues.push(
+                  `- [tsc] ${fileStr}:${lineNo}:${colNo} [${sev}] (${code}) ${msg}`
+                );
+              }
             }
             return { issues: localIssues, errorCount: errCnt, warningCount: warnCnt };
           })()
