@@ -25,13 +25,17 @@ describe("TestUniversalHarness", () => {
     fs.mkdirSync(sandboxRoot, { recursive: true });
 
     try {
-      // 1. Empty directory fails HAR001 & GIT001
+      // 1. Empty directory fails GIT001 (and no longer emits removed HAR001/ARC001)
   const failEmpty = runCli(sandboxRoot, ["doctor", "--json"]);
   assert.equal(failEmpty.status, 1);
   const emptyReport = JSON.parse(failEmpty.stdout);
   assert.equal(emptyReport.ok, false);
-  assert.ok(emptyReport.diagnostics.some((d) => d.code === "HAR001"));
   assert.ok(emptyReport.diagnostics.some((d) => d.code === "GIT001"));
+  assert.equal(
+    emptyReport.diagnostics.some((d) => d.code === "HAR001" || d.code === "ARC001"),
+    false,
+    `HAR001/ARC001 must no longer be emitted, got: ${JSON.stringify(emptyReport.diagnostics)}`
+  );
 
   // 2. harness init sets up full structure and passes doctor
   const initRes = runCli(sandboxRoot, ["init"]);
@@ -69,10 +73,10 @@ describe("TestUniversalHarness", () => {
   assert.equal(runCli(sandboxRoot, ["doctor"]).status, 0);
 
   // 5. Dead link (LNK001), broken anchor (LNK002), conversation remnant (VOX001), and invalid suppression (SUP001)
-  const originalProjectsMd = fs.readFileSync(path.join(sandboxRoot, "PROJECTS.md"), "utf8");
+  const originalReadmeMd = fs.readFileSync(path.join(sandboxRoot, "README.md"), "utf8");
   fs.appendFileSync(
-    path.join(sandboxRoot, "PROJECTS.md"),
-    "\n根据你的要求，See [missing file](docs/non-existent.md) and [missing anchor](docs/README.md#no-such-heading).\n<!-- harness-ignore VOX001 -->\n",
+    path.join(sandboxRoot, "README.md"),
+    "\n根据你的要求，See [missing file](docs/non-existent.md) and [missing anchor](docs/reference/INDEX.md#no-such-heading).\n<!-- harness-ignore VOX001 -->\n",
     "utf8"
   );
   const linkFail = JSON.parse(runCli(sandboxRoot, ["doctor", "--json"]).stdout);
@@ -108,8 +112,8 @@ describe("TestUniversalHarness", () => {
   assert.equal(runCli(sandboxRoot, ["clean", "--all"]).status, 0);
   assert.equal(fs.existsSync(freshWork), false, "harness clean --all should remove all sandbox items");
 
-  // Restore PROJECTS.md so sandbox repo passes doctor cleanly before testing TST001/TST002 & typecheck hooks
-  fs.writeFileSync(path.join(sandboxRoot, "PROJECTS.md"), originalProjectsMd, "utf8");
+  // Restore README.md so sandbox repo passes doctor cleanly before testing TST001/TST002 & typecheck hooks
+  fs.writeFileSync(path.join(sandboxRoot, "README.md"), originalReadmeMd, "utf8");
   assert.equal(runCli(sandboxRoot, ["doctor"]).status, 0);
 
   // 7. Test Contract Static Checks (TST001 & TST002 in harness doctor and harness rule)
@@ -812,7 +816,7 @@ describe("TestUniversalHarness", () => {
   );
   assert.ok(
     dir001Report.diagnostics.some((d) => d.code === "DIR001" && d.file === "docs/assets"),
-    "Non-standard docs/assets/ directory must trigger DIR001 (only the 4 standard docs/ subdirectories are allowed)"
+    "Non-standard docs/assets/ directory must trigger DIR001 (only the 3 standard docs/ subdirectories are allowed)"
   );
   const rootPngDiag = dir001Report.diagnostics.find(
     (d) => d.code === "DIR001" && d.file === "frame_00.png"
@@ -1353,36 +1357,28 @@ function withInitializedSandbox(name, fn) {
 describe("TestSpecRemovalContract", () => {
   it("test_init_in_fresh_repo_omits_docs_spec_and_changelog_and_passes_doctor", () => {
     withInitializedSandbox("spec-removal-init", (sandboxRoot) => {
-      assert.equal(
-        fs.existsSync(path.join(sandboxRoot, "docs", "spec")),
-        false,
-        "harness init must NOT create docs/spec/"
-      );
-      assert.equal(
-        fs.existsSync(path.join(sandboxRoot, "CHANGELOG.md")),
-        false,
-        "harness init must NOT create CHANGELOG.md"
-      );
-      assert.equal(
-        fs.existsSync(path.join(sandboxRoot, "docs", "architecture", "deployment.md")),
-        false,
-        "harness init must NOT create optional docs/architecture/deployment.md"
-      );
-
-      const expectedPaths = [
-        "docs/architecture",
-        "docs/adr/superseded",
-        "docs/runbooks",
-        "docs/reference",
-        "README.md",
-        "AGENTS.md",
+      for (const omittedPath of [
+        "docs/spec",
+        "CHANGELOG.md",
         "PROJECTS.md",
         "docs/README.md",
-        "docs/architecture/overview.md",
-        "docs/architecture/data-flow.md",
-        "docs/architecture/data-model.md",
-        "docs/architecture/invariants.md",
+        "docs/architecture",
+      ]) {
+        assert.equal(
+          fs.existsSync(path.join(sandboxRoot, omittedPath)),
+          false,
+          `harness init must NOT create ${omittedPath}`
+        );
+      }
+
+      const expectedPaths = [
+        "docs/adr/superseded/.gitkeep",
+        "docs/runbooks/.gitkeep",
         "docs/reference/INDEX.md",
+        "tests/.gitkeep",
+        "README.md",
+        "AGENTS.md",
+        ".gitignore",
       ];
       for (const relPath of expectedPaths) {
         assert.equal(
@@ -1391,6 +1387,16 @@ describe("TestSpecRemovalContract", () => {
           `harness init must create ${relPath}`
         );
       }
+
+      const docsEntries = fs
+        .readdirSync(path.join(sandboxRoot, "docs"))
+        .filter((name) => name !== ".DS_Store")
+        .sort();
+      assert.deepEqual(
+        docsEntries,
+        ["adr", "reference", "runbooks"],
+        `harness init must create ONLY docs/{adr,reference,runbooks}, got: ${JSON.stringify(docsEntries)}`
+      );
 
       const doctorRes = runCli(sandboxRoot, ["doctor", "--json"]);
       assert.equal(doctorRes.status, 0, doctorRes.stderr || doctorRes.stdout);
@@ -1486,147 +1492,55 @@ describe("TestChangelogForbiddenContract", () => {
   });
 });
 
-describe("TestArchitectureFixedSlotsContract", () => {
-  it("test_doctor_with_all_five_allowed_architecture_files_passes_cleanly", () => {
-    withInitializedSandbox("arch-fixed-slots-valid", (sandboxRoot) => {
-      const archDir = path.join(sandboxRoot, "docs", "architecture");
-      fs.writeFileSync(
-        path.join(archDir, "overview.md"),
-        "# System Overview\n\n```mermaid\nflowchart TD\n  User --> App\n```\n",
-        "utf8"
-      );
-      fs.writeFileSync(
-        path.join(archDir, "data-flow.md"),
-        "# Data Flow\n\n```mermaid\nflowchart LR\n  Input --> Output\n```\n",
-        "utf8"
-      );
-      fs.writeFileSync(path.join(archDir, "data-model.md"), "# Data Model\n", "utf8");
-      fs.writeFileSync(path.join(archDir, "invariants.md"), "# Invariants\n", "utf8");
-      fs.writeFileSync(path.join(archDir, "deployment.md"), "# Deployment\n", "utf8");
-      fs.writeFileSync(path.join(archDir, ".gitkeep"), "", "utf8");
-
-      const doctorRes = runCli(sandboxRoot, ["doctor", "--json"]);
-      assert.equal(doctorRes.status, 0, doctorRes.stderr || doctorRes.stdout);
-      const report = JSON.parse(doctorRes.stdout);
-      assert.equal(report.ok, true);
-      assert.deepEqual(report.diagnostics, []);
-    });
-  });
-
-  it("test_doctor_with_missing_required_architecture_file_fails_with_har001", () => {
-    const requiredFiles = [
-      "docs/architecture/data-flow.md",
-      "docs/architecture/data-model.md",
-      "docs/architecture/invariants.md",
-    ];
-    for (const relPath of requiredFiles) {
-      const slug = path.basename(relPath, ".md");
-      withInitializedSandbox(`arch-missing-${slug}`, (sandboxRoot) => {
-        fs.rmSync(path.join(sandboxRoot, relPath), { force: true });
-
-        const doctorRes = runCli(sandboxRoot, ["doctor", "--json"]);
+describe("TestLeanDocsAndRemovedRulesContract", () => {
+  it("test_har001_and_arc001_are_removed_from_rules_and_cli_help", () => {
+    withInitializedSandbox("removed-rules-cli", (sandboxRoot) => {
+      for (const removedCode of ["HAR001", "ARC001"]) {
+        const res = runCli(sandboxRoot, ["rule", removedCode]);
         assert.notEqual(
-          doctorRes.status,
+          res.status,
           0,
-          `harness doctor must fail when required file ${relPath} is missing`
+          `harness rule ${removedCode} must fail with non-zero exit code`
         );
-        const report = JSON.parse(doctorRes.stdout);
-        assert.equal(report.ok, false);
-        assert.ok(
-          report.diagnostics.some((d) => d.code === "HAR001" && d.file === relPath),
-          `Expected HAR001 pointing to ${relPath}, got: ${JSON.stringify(report.diagnostics)}`
-        );
-      });
-    }
-  });
+      }
 
-  it("test_doctor_with_plain_text_overview_md_fails_with_arc001", () => {
-    withInitializedSandbox("arch-arc001-overview-missing", (sandboxRoot) => {
-      const archDir = path.join(sandboxRoot, "docs", "architecture");
-      fs.writeFileSync(
-        path.join(archDir, "overview.md"),
-        "# System Overview\n\nPlain text without any diagram.\n",
-        "utf8"
-      );
-      fs.writeFileSync(
-        path.join(archDir, "data-flow.md"),
-        "# Data Flow\n\n```mermaid\nflowchart LR\n  A --> B\n```\n",
-        "utf8"
-      );
+      const ruleAllRes = runCli(sandboxRoot, ["rule", "--all"]);
+      assert.equal(ruleAllRes.status, 0, ruleAllRes.stderr);
+      assert.equal(ruleAllRes.stdout.includes("HAR001"), false, "rule --all must not contain HAR001");
+      assert.equal(ruleAllRes.stdout.includes("ARC001"), false, "rule --all must not contain ARC001");
 
-      const doctorRes = runCli(sandboxRoot, ["doctor", "--json"]);
-      assert.notEqual(
-        doctorRes.status,
-        0,
-        "harness doctor must fail when docs/architecture/overview.md has 0 mermaid blocks"
-      );
-      const report = JSON.parse(doctorRes.stdout);
-      assert.equal(report.ok, false);
-      assert.ok(
-        report.diagnostics.some(
-          (d) => d.code === "ARC001" && d.file === "docs/architecture/overview.md"
-        ),
-        `Expected ARC001 pointing to docs/architecture/overview.md, got: ${JSON.stringify(report.diagnostics)}`
-      );
+      const helpRes = runCli(sandboxRoot, ["help"]);
+      assert.equal(helpRes.status, 0, helpRes.stderr);
+      assert.equal(helpRes.stdout.includes("HAR001"), false, "help output must not contain HAR001");
+      assert.equal(helpRes.stdout.includes("ARC001"), false, "help output must not contain ARC001");
       assert.equal(
-        report.diagnostics.some(
-          (d) => d.code === "ARC001" && d.file === "docs/architecture/data-flow.md"
-        ),
+        helpRes.stdout.includes("docs/README.md"),
         false,
-        "docs/architecture/data-flow.md with a mermaid block must not trigger ARC001"
+        "help output must not mention docs/README.md"
       );
     });
   });
 
-  it("test_doctor_with_plain_text_data_flow_md_fails_with_arc001", () => {
-    withInitializedSandbox("arch-arc001-data-flow-missing", (sandboxRoot) => {
-      const archDir = path.join(sandboxRoot, "docs", "architecture");
+  it("test_doctor_permits_lean_three_docs_subdirs_without_shell_docs", () => {
+    withInitializedSandbox("lean-docs-valid", (sandboxRoot) => {
       fs.writeFileSync(
-        path.join(archDir, "overview.md"),
-        "# System Overview\n\n```mermaid\nflowchart TD\n  A --> B\n```\n",
+        path.join(sandboxRoot, "docs", "adr", "0001-use-sqlite.md"),
+        "# 0001 Use SQLite\n\nStatus: Accepted\n",
         "utf8"
       );
       fs.writeFileSync(
-        path.join(archDir, "data-flow.md"),
-        "# Data Flow\n\nPlain text without any diagram.\n",
-        "utf8"
-      );
-
-      const doctorRes = runCli(sandboxRoot, ["doctor", "--json"]);
-      assert.notEqual(
-        doctorRes.status,
-        0,
-        "harness doctor must fail when docs/architecture/data-flow.md has 0 mermaid blocks"
-      );
-      const report = JSON.parse(doctorRes.stdout);
-      assert.equal(report.ok, false);
-      assert.ok(
-        report.diagnostics.some(
-          (d) => d.code === "ARC001" && d.file === "docs/architecture/data-flow.md"
-        ),
-        `Expected ARC001 pointing to docs/architecture/data-flow.md, got: ${JSON.stringify(report.diagnostics)}`
-      );
-      assert.equal(
-        report.diagnostics.some(
-          (d) => d.code === "ARC001" && d.file === "docs/architecture/overview.md"
-        ),
-        false,
-        "docs/architecture/overview.md with a mermaid block must not trigger ARC001"
-      );
-    });
-  });
-
-  it("test_doctor_with_one_mermaid_in_overview_and_one_in_data_flow_passes_arc001", () => {
-    withInitializedSandbox("arch-arc001-both-valid", (sandboxRoot) => {
-      const archDir = path.join(sandboxRoot, "docs", "architecture");
-      fs.writeFileSync(
-        path.join(archDir, "overview.md"),
-        "# System Overview\n\n```mermaid\nflowchart TD\n  Client --> Server\n```\n",
+        path.join(sandboxRoot, "docs", "runbooks", "deploy.md"),
+        "# Deploy Runbook\n\nRun smoke checks.\n",
         "utf8"
       );
       fs.writeFileSync(
-        path.join(archDir, "data-flow.md"),
-        "# Data Flow\n\n```mermaid\nflowchart LR\n  Request --> Response\n```\n",
+        path.join(sandboxRoot, "docs", "reference", "spec.txt"),
+        "vendor spec\n",
+        "utf8"
+      );
+      fs.appendFileSync(
+        path.join(sandboxRoot, "docs", "reference", "INDEX.md"),
+        "| `spec.txt` | Vendor specification | Frozen |\n",
         "utf8"
       );
 
@@ -1634,56 +1548,66 @@ describe("TestArchitectureFixedSlotsContract", () => {
       assert.equal(doctorRes.status, 0, doctorRes.stderr || doctorRes.stdout);
       const report = JSON.parse(doctorRes.stdout);
       assert.equal(report.ok, true);
-      assert.equal(
-        report.diagnostics.some((d) => d.code === "ARC001"),
-        false,
-        `Expected 1 mermaid block in overview.md and 1 in data-flow.md to pass ARC001, got: ${JSON.stringify(report.diagnostics)}`
-      );
       assert.deepEqual(report.diagnostics, []);
     });
   });
 
-  it("test_doctor_with_arbitrary_architecture_topic_file_fails_with_dir001", () => {
-    withInitializedSandbox("arch-fixed-slots-bad-file", (sandboxRoot) => {
-      const badFile = path.join(sandboxRoot, "docs", "architecture", "billing-topic.md");
-      fs.writeFileSync(badFile, "# Billing Topic\n", "utf8");
+  it("test_doctor_with_docs_architecture_directory_fails_with_dir001", () => {
+    withInitializedSandbox("lean-docs-reject-arch", (sandboxRoot) => {
+      const archDir = path.join(sandboxRoot, "docs", "architecture");
+      fs.mkdirSync(archDir, { recursive: true });
+      fs.writeFileSync(path.join(archDir, "overview.md"), "# Overview\n", "utf8");
 
       const doctorRes = runCli(sandboxRoot, ["doctor", "--json"]);
       assert.notEqual(
         doctorRes.status,
         0,
-        "harness doctor must fail when an unauthorized file exists in docs/architecture/"
+        "harness doctor must fail when docs/architecture/ exists"
       );
       const report = JSON.parse(doctorRes.stdout);
       assert.equal(report.ok, false);
       assert.ok(
-        report.diagnostics.some(
-          (d) => d.code === "DIR001" && d.file === "docs/architecture/billing-topic.md"
-        ),
-        `Expected DIR001 pointing to docs/architecture/billing-topic.md, got: ${JSON.stringify(report.diagnostics)}`
+        report.diagnostics.some((d) => d.code === "DIR001" && d.file === "docs/architecture"),
+        `Expected DIR001 pointing to docs/architecture, got: ${JSON.stringify(report.diagnostics)}`
+      );
+      assert.equal(
+        report.diagnostics.some((d) => d.code === "ARC001" || d.code === "HAR001"),
+        false,
+        `ARC001/HAR001 must not be emitted, got: ${JSON.stringify(report.diagnostics)}`
       );
     });
   });
 
-  it("test_doctor_with_architecture_subdirectory_fails_with_dir001", () => {
-    withInitializedSandbox("arch-fixed-slots-bad-subdir", (sandboxRoot) => {
-      const badSubdir = path.join(sandboxRoot, "docs", "architecture", "modules");
-      fs.mkdirSync(badSubdir, { recursive: true });
-      fs.writeFileSync(path.join(badSubdir, "auth.md"), "# Auth Module\n", "utf8");
+  it("test_doctor_with_docs_readme_file_fails_with_dir001", () => {
+    withInitializedSandbox("lean-docs-reject-docs-readme", (sandboxRoot) => {
+      fs.writeFileSync(path.join(sandboxRoot, "docs", "README.md"), "# Docs\n", "utf8");
+
+      const doctorRes = runCli(sandboxRoot, ["doctor", "--json"]);
+      assert.notEqual(doctorRes.status, 0, "harness doctor must fail when docs/README.md exists");
+      const report = JSON.parse(doctorRes.stdout);
+      assert.equal(report.ok, false);
+      assert.ok(
+        report.diagnostics.some((d) => d.code === "DIR001" && d.file === "docs/README.md"),
+        `Expected DIR001 pointing to docs/README.md, got: ${JSON.stringify(report.diagnostics)}`
+      );
+    });
+  });
+
+  it("test_doctor_with_undeclared_root_projects_md_fails_with_dir001", () => {
+    withInitializedSandbox("lean-docs-reject-projects-md", (sandboxRoot) => {
+      fs.writeFileSync(path.join(sandboxRoot, "PROJECTS.md"), "# Projects\n", "utf8");
 
       const doctorRes = runCli(sandboxRoot, ["doctor", "--json"]);
       assert.notEqual(
         doctorRes.status,
         0,
-        "harness doctor must fail when a subdirectory exists in docs/architecture/"
+        "harness doctor must fail when undeclared PROJECTS.md exists in repository root"
       );
       const report = JSON.parse(doctorRes.stdout);
       assert.equal(report.ok, false);
       assert.ok(
-        report.diagnostics.some(
-          (d) => d.code === "DIR001" && d.file === "docs/architecture/modules"
-        ),
-        `Expected DIR001 pointing to docs/architecture/modules, got: ${JSON.stringify(report.diagnostics)}`
+        report.diagnostics.some((d) => d.code === "DIR001" && d.file === "PROJECTS.md"),
+        `Expected DIR001 pointing to PROJECTS.md, got: ${JSON.stringify(report.diagnostics)}`
       );
     });
   });

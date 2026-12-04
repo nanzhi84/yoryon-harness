@@ -839,113 +839,62 @@ describe("TestPythonTestClassNaming", () => {
   });
 });
 
-describe("TestArchitectureDiagramTypes", () => {
-  it("test_overview_with_unsupported_diagram_type_fails_with_arc001", () => {
-    withInitializedSandbox("arc001-overview-type-", (sandbox) => {
-      const overviewPath = path.join(sandbox, "docs", "architecture", "overview.md");
-      fs.writeFileSync(
-        overviewPath,
-        [
-          "# System Overview",
-          "",
-          "```mermaid",
-          "pie",
-          '  "Alpha" : 60',
-          '  "Beta" : 40',
-          "```",
-          "",
-        ].join("\n"),
-        "utf8"
-      );
-
-      const bad = runDoctorJson(sandbox);
-      assert.notEqual(bad.status, 0, "overview.md with pie diagram must fail ARC001");
-      assert.ok(
-        bad.report.diagnostics.some(
-          (d) => d.code === "ARC001" && d.file === "docs/architecture/overview.md"
-        ),
-        `Expected ARC001 on overview.md pie diagram, got: ${JSON.stringify(bad.report.diagnostics)}`
-      );
-
-      // Valid flowchart and graph diagrams both pass
-      for (const diagramHeader of ["flowchart TD", "graph LR"]) {
-        fs.writeFileSync(
-          overviewPath,
-          `# System Overview\n\n\`\`\`mermaid\n${diagramHeader}\n  CLI --> Core\n\`\`\`\n`,
-          "utf8"
-        );
-        const good = runDoctorJson(sandbox);
-        assert.equal(
-          good.status,
-          0,
-          `overview.md with ${diagramHeader} must pass ARC001, got: ${JSON.stringify(good.report.diagnostics)}`
-        );
-        assert.equal(good.report.diagnostics.some((d) => d.code === "ARC001"), false);
-      }
-    });
-  });
-
-  it("test_data_flow_with_unsupported_diagram_type_fails_with_arc001", () => {
-    withInitializedSandbox("arc001-dataflow-type-", (sandbox) => {
-      const dataFlowPath = path.join(sandbox, "docs", "architecture", "data-flow.md");
-      fs.writeFileSync(
-        dataFlowPath,
-        [
-          "# Data Flow",
-          "",
-          "```mermaid",
-          "erDiagram",
-          "  USER ||--o{ ORDER : places",
-          "```",
-          "",
-        ].join("\n"),
-        "utf8"
-      );
-
-      const bad = runDoctorJson(sandbox);
-      assert.notEqual(bad.status, 0, "data-flow.md with erDiagram must fail ARC001");
-      assert.ok(
-        bad.report.diagnostics.some(
-          (d) => d.code === "ARC001" && d.file === "docs/architecture/data-flow.md"
-        ),
-        `Expected ARC001 on data-flow.md erDiagram, got: ${JSON.stringify(bad.report.diagnostics)}`
-      );
-
-      // Valid sequenceDiagram, flowchart, and graph diagrams all pass
-      const validBlocks = [
-        "sequenceDiagram\n  Client->>Server: Request",
-        "flowchart LR\n  Input --> Output",
-        "graph TD\n  Start --> End",
-      ];
-      for (const block of validBlocks) {
-        fs.writeFileSync(dataFlowPath, `# Data Flow\n\n\`\`\`mermaid\n${block}\n\`\`\`\n`, "utf8");
-        const good = runDoctorJson(sandbox);
-        assert.equal(
-          good.status,
-          0,
-          `data-flow.md with valid diagram must pass ARC001, got: ${JSON.stringify(good.report.diagnostics)}`
-        );
-        assert.equal(good.report.diagnostics.some((d) => d.code === "ARC001"), false);
-      }
-    });
-  });
-
-  it("test_data_model_without_diagram_block_still_passes_arc001", () => {
-    withInitializedSandbox("arc001-datamodel-plain-", (sandbox) => {
-      fs.writeFileSync(
-        path.join(sandbox, "docs", "architecture", "data-model.md"),
-        "# Data Model\n\nPlain prose pointers without any diagram fence.\n",
-        "utf8"
-      );
+describe("TestLeanDocsEnforcement", () => {
+  it("test_har001_and_arc001_are_not_registered_or_emitted_on_minimal_repo", () => {
+    withInitializedSandbox("lean-docs-no-har-arc-", (sandbox) => {
+      // Remove optional entry files and docs directory; only GIT001/DIR001 etc. may apply, never HAR001 or ARC001
+      fs.rmSync(path.join(sandbox, "README.md"), { force: true });
+      fs.rmSync(path.join(sandbox, "AGENTS.md"), { force: true });
+      fs.rmSync(path.join(sandbox, "docs"), { recursive: true, force: true });
 
       const res = runDoctorJson(sandbox);
-      assert.equal(
-        res.status,
-        0,
-        `data-model.md without a diagram block must still pass ARC001, got: ${JSON.stringify(res.report.diagnostics)}`
-      );
+      assert.equal(res.status, 0, JSON.stringify(res.report.diagnostics));
       assert.equal(res.report.ok, true);
-      assert.equal(res.report.diagnostics.some((d) => d.code === "ARC001"), false);
+      assert.equal(
+        res.report.diagnostics.some((d) => d.code === "HAR001" || d.code === "ARC001"),
+        false,
+        `HAR001/ARC001 must never be emitted, got: ${JSON.stringify(res.report.diagnostics)}`
+      );
+
+      for (const removedCode of ["HAR001", "ARC001"]) {
+        const ruleRes = runCli(sandbox, ["rule", removedCode]);
+        assert.notEqual(ruleRes.status, 0, `Removed rule ${removedCode} must not be registered`);
+      }
+    });
+  });
+
+  it("test_dir001_allows_three_docs_subdirs_and_rejects_architecture_and_docs_readme", () => {
+    withInitializedSandbox("lean-docs-dir001-", (sandbox) => {
+      // Valid files under adr/, runbooks/, reference/ pass cleanly
+      fs.writeFileSync(
+        path.join(sandbox, "docs", "adr", "0001-adopt-esm.md"),
+        "# 0001 Adopt ESM\n\nStatus: Accepted\n",
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(sandbox, "docs", "runbooks", "release.md"),
+        "# Release\n\nRun checks.\n",
+        "utf8"
+      );
+      const valid = runDoctorJson(sandbox);
+      assert.equal(valid.status, 0, JSON.stringify(valid.report.diagnostics));
+      assert.deepEqual(valid.report.diagnostics, []);
+
+      // Adding docs/architecture/ and docs/README.md must both be rejected by DIR001
+      fs.mkdirSync(path.join(sandbox, "docs", "architecture"), { recursive: true });
+      fs.writeFileSync(path.join(sandbox, "docs", "architecture", "overview.md"), "# Overview\n", "utf8");
+      fs.writeFileSync(path.join(sandbox, "docs", "README.md"), "# Docs\n", "utf8");
+
+      const rejected = runDoctorJson(sandbox);
+      assert.notEqual(rejected.status, 0, "docs/architecture/ and docs/README.md must fail DIR001");
+      assert.ok(
+        rejected.report.diagnostics.some((d) => d.code === "DIR001" && d.file === "docs/architecture"),
+        `Expected DIR001 on docs/architecture, got: ${JSON.stringify(rejected.report.diagnostics)}`
+      );
+      assert.ok(
+        rejected.report.diagnostics.some((d) => d.code === "DIR001" && d.file === "docs/README.md"),
+        `Expected DIR001 on docs/README.md, got: ${JSON.stringify(rejected.report.diagnostics)}`
+      );
     });
   });
 });

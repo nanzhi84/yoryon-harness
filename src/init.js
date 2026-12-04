@@ -8,7 +8,6 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TEMPLATES_DIR = path.resolve(__dirname, "../templates");
 
 const REQUIRED_DIRS = [
-  "docs/architecture",
   "docs/adr/superseded",
   "docs/runbooks",
   "docs/reference",
@@ -84,13 +83,7 @@ export function runInit(targetRoot = process.cwd(), options = {}) {
   // Copy core specification & template files
   const templateFiles = [
     { path: "AGENTS.md", overwrite: force },
-    { path: "docs/README.md", overwrite: force },
     { path: "README.md", overwrite: false },
-    { path: "PROJECTS.md", overwrite: false },
-    { path: "docs/architecture/overview.md", overwrite: false },
-    { path: "docs/architecture/data-flow.md", overwrite: false },
-    { path: "docs/architecture/data-model.md", overwrite: false },
-    { path: "docs/architecture/invariants.md", overwrite: false },
     { path: "docs/reference/INDEX.md", overwrite: false },
   ];
 
@@ -131,7 +124,7 @@ export function runInit(targetRoot = process.cwd(), options = {}) {
 }
 
 /**
- * `harness sync`: Upgrade only universal specification files (`AGENTS.md` and `docs/README.md`)
+ * `harness sync`: Upgrade only the universal specification file (`AGENTS.md`)
  * and ensure required directories + `.gitignore` rules exist, without touching project-specific docs.
  */
 export function runSync(targetRoot = process.cwd()) {
@@ -145,7 +138,7 @@ export function runSync(targetRoot = process.cwd()) {
     }
   }
 
-  const universalFiles = ["AGENTS.md", "docs/README.md"];
+  const universalFiles = ["AGENTS.md"];
   for (const relPath of universalFiles) {
     copyTemplateFile(relPath, targetRoot, { overwrite: true });
     actions.push(`synced  ${relPath}`);

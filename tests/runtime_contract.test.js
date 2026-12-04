@@ -389,13 +389,18 @@ describe("TestRepoDogfoodingConfig", () => {
     assert.ok(Array.isArray(config.protectedPaths), "protectedPaths must be an array");
     for (const requiredProtected of [
       "AGENTS.md",
-      "docs/README.md",
       "templates/AGENTS.md",
-      "templates/docs/README.md",
     ]) {
       assert.ok(
         config.protectedPaths.includes(requiredProtected),
         `protectedPaths must cover ${requiredProtected}, got: ${JSON.stringify(config.protectedPaths)}`
+      );
+    }
+    for (const removedProtected of ["docs/README.md", "templates/docs/README.md"]) {
+      assert.equal(
+        config.protectedPaths.includes(removedProtected),
+        false,
+        `protectedPaths must NOT include removed ${removedProtected}, got: ${JSON.stringify(config.protectedPaths)}`
       );
     }
 
@@ -522,6 +527,23 @@ describe("TestRepositoryHygieneAndCi", () => {
       false,
       "Unreferenced templates/gitignore.tpl must be removed"
     );
+  });
+
+  it("test_removed_shell_doc_stubs_and_templates_do_not_exist", () => {
+    for (const removedPath of [
+      "PROJECTS.md",
+      "docs/README.md",
+      "docs/architecture",
+      "templates/PROJECTS.md",
+      "templates/docs/README.md",
+      "templates/docs/architecture",
+    ]) {
+      assert.equal(
+        fs.existsSync(path.join(REPO_ROOT, removedPath)),
+        false,
+        `Removed shell doc stub '${removedPath}' must not exist`
+      );
+    }
   });
 
   it("test_ci_workflow_exists_and_runs_tests_and_doctor", () => {

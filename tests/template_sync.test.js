@@ -62,26 +62,17 @@ function initHarnessSandbox(prefix) {
 
 function copyTemplateMastersFromInitializedSandbox(sandbox) {
   const templatesDir = path.join(sandbox, "templates");
-  fs.mkdirSync(path.join(templatesDir, "docs", "architecture"), { recursive: true });
   fs.mkdirSync(path.join(templatesDir, "docs", "reference"), { recursive: true });
   fs.mkdirSync(path.join(templatesDir, "docs", "adr", "superseded"), { recursive: true });
   fs.mkdirSync(path.join(templatesDir, "docs", "runbooks"), { recursive: true });
   fs.copyFileSync(path.join(sandbox, "README.md"), path.join(templatesDir, "README.md"));
   fs.copyFileSync(path.join(sandbox, "AGENTS.md"), path.join(templatesDir, "AGENTS.md"));
-  fs.copyFileSync(path.join(sandbox, "PROJECTS.md"), path.join(templatesDir, "PROJECTS.md"));
-  fs.copyFileSync(path.join(sandbox, "docs", "README.md"), path.join(templatesDir, "docs", "README.md"));
   fs.copyFileSync(
     path.join(sandbox, "docs", "reference", "INDEX.md"),
     path.join(templatesDir, "docs", "reference", "INDEX.md")
   );
   fs.writeFileSync(path.join(templatesDir, "docs", "adr", "superseded", ".gitkeep"), "", "utf8");
   fs.writeFileSync(path.join(templatesDir, "docs", "runbooks", ".gitkeep"), "", "utf8");
-  for (const name of ["overview.md", "data-flow.md", "data-model.md", "invariants.md"]) {
-    fs.copyFileSync(
-      path.join(sandbox, "docs", "architecture", name),
-      path.join(templatesDir, "docs", "architecture", name)
-    );
-  }
 }
 
 function initGitRepo(sandbox) {
@@ -142,8 +133,8 @@ describe("TestTemplateSyncGuard", () => {
     }
   });
 
-  it("test_drifted_root_docs_readme_fails_doctor_with_sync001_and_passes_after_sync", () => {
-    const sandbox = initHarnessSandbox("template-sync-docs-readme-");
+  it("test_sync_updates_only_agents_md_and_does_not_manage_removed_docs", () => {
+    const sandbox = initHarnessSandbox("template-sync-only-agents-");
     try {
       fs.mkdirSync(path.join(sandbox, ".agents"), { recursive: true });
       fs.writeFileSync(
@@ -153,41 +144,50 @@ describe("TestTemplateSyncGuard", () => {
       );
       copyTemplateMastersFromInitializedSandbox(sandbox);
 
-      fs.appendFileSync(
-        path.join(sandbox, "docs", "README.md"),
-        "\n<!-- drifted local docs readme edit -->\n",
-        "utf8"
-      );
+      const customReadme = "# Custom Project\n\nKeep this untouched on sync.\n";
+      fs.writeFileSync(path.join(sandbox, "README.md"), customReadme, "utf8");
+      fs.writeFileSync(path.join(sandbox, "AGENTS.md"), "# AGENTS.md\n\nDrifted copy.\n", "utf8");
 
-      const drifted = runDoctorJson(sandbox);
-      assert.notEqual(drifted.status, 0, "Drifted docs/README.md must fail harness doctor");
-      assert.equal(drifted.report.ok, false);
-      const syncDiag = drifted.report.diagnostics.find(
-        (d) =>
-          d.code === "SYNC001" &&
-          (d.file === "docs/README.md" || (d.message || "").includes("docs/README.md"))
+      // A stray templates/docs/README.md must not trigger SYNC001 (SYNC001 tracks only AGENTS.md)
+      fs.writeFileSync(path.join(sandbox, "templates", "docs", "README.md"), "# Legacy Docs\n", "utf8");
+      const beforeSync = runDoctorJson(sandbox);
+      assert.equal(
+        beforeSync.report.diagnostics.some(
+          (d) => d.code === "SYNC001" && (d.file === "docs/README.md" || (d.message || "").includes("docs/README.md"))
+        ),
+        false,
+        `SYNC001 must NOT track docs/README.md, got: ${JSON.stringify(beforeSync.report.diagnostics)}`
       );
       assert.ok(
-        syncDiag,
-        `Expected SYNC001 diagnostic for docs/README.md, got: ${JSON.stringify(drifted.report.diagnostics)}`
-      );
-      assert.match(
-        syncDiag.fix || "",
-        /sync/i,
-        `Expected SYNC001 fix hint to mention sync, got: ${JSON.stringify(syncDiag)}`
+        beforeSync.report.diagnostics.some((d) => d.code === "SYNC001" && d.file === "AGENTS.md"),
+        `Expected SYNC001 for drifted AGENTS.md, got: ${JSON.stringify(beforeSync.report.diagnostics)}`
       );
 
       const syncRes = runCli(sandbox, ["sync"]);
       assert.equal(syncRes.status, 0, syncRes.stderr + syncRes.stdout);
 
-      const synced = runDoctorJson(sandbox);
-      assert.equal(synced.status, 0, JSON.stringify(synced.report.diagnostics));
-      assert.equal(synced.report.ok, true);
       assert.equal(
-        synced.report.diagnostics.some((d) => d.code === "SYNC001"),
-        false,
-        "SYNC001 must clear after running harness sync"
+        fs.readFileSync(path.join(sandbox, "AGENTS.md"), "utf8"),
+        fs.readFileSync(path.join(REPO_ROOT, "templates", "AGENTS.md"), "utf8"),
+        "harness sync must sync AGENTS.md from templates/AGENTS.md"
       );
+      assert.equal(
+        fs.readFileSync(path.join(sandbox, "README.md"), "utf8"),
+        customReadme,
+        "harness sync must preserve project README.md"
+      );
+      for (const removedRel of ["docs/README.md", "PROJECTS.md", "docs/architecture"]) {
+        assert.equal(
+          fs.existsSync(path.join(sandbox, removedRel)),
+          false,
+          `harness sync must NOT create ${removedRel}`
+        );
+      }
+
+      const afterSync = runDoctorJson(sandbox);
+      assert.equal(afterSync.status, 0, JSON.stringify(afterSync.report.diagnostics));
+      assert.equal(afterSync.report.ok, true);
+      assert.deepEqual(afterSync.report.diagnostics, []);
     } finally {
       fs.rmSync(sandbox, { recursive: true, force: true });
     }
@@ -226,11 +226,6 @@ describe("TestTemplateSyncGuard", () => {
     try {
       assert.equal(fs.existsSync(path.join(sandbox, "templates")), false);
       fs.appendFileSync(path.join(sandbox, "AGENTS.md"), "\n<!-- downstream custom note -->\n", "utf8");
-      fs.appendFileSync(
-        path.join(sandbox, "docs", "README.md"),
-        "\n<!-- downstream custom docs note -->\n",
-        "utf8"
-      );
 
       const res = runDoctorJson(sandbox);
       assert.equal(res.status, 0, JSON.stringify(res.report.diagnostics));
@@ -238,7 +233,7 @@ describe("TestTemplateSyncGuard", () => {
       assert.equal(
         res.report.diagnostics.some((d) => d.code === "SYNC001"),
         false,
-        "SYNC001 must NOT trigger in downstream repos lacking templates/AGENTS.md and templates/docs/README.md"
+        "SYNC001 must NOT trigger in downstream repos lacking templates/AGENTS.md"
       );
     } finally {
       fs.rmSync(sandbox, { recursive: true, force: true });
@@ -256,13 +251,12 @@ describe("TestProtectedTemplateSyncExemption", () => {
       fs.mkdirSync(path.join(sandbox, ".agents"), { recursive: true });
       fs.writeFileSync(
         path.join(sandbox, ".agents", "harness.json"),
-        JSON.stringify({ protectedPaths: ["AGENTS.md", "docs/README.md"] }, null, 2),
+        JSON.stringify({ protectedPaths: ["AGENTS.md"] }, null, 2),
         "utf8"
       );
 
-      // Commit older baseline versions of AGENTS.md and docs/README.md
+      // Commit older baseline version of AGENTS.md
       fs.writeFileSync(path.join(sandbox, "AGENTS.md"), "# AGENTS.md\n\nPrevious baseline version.\n", "utf8");
-      fs.writeFileSync(path.join(sandbox, "docs", "README.md"), "# Docs\n\nPrevious docs baseline.\n", "utf8");
       assert.equal(runGit(sandbox, ["add", "-A"]).status, 0);
       assert.equal(
         runGit(sandbox, ["commit", "-m", "chore: commit older baseline"], {
@@ -274,13 +268,8 @@ describe("TestProtectedTemplateSyncExemption", () => {
       const cleanBaseline = runDoctorJson(sandbox);
       assert.equal(cleanBaseline.status, 0, JSON.stringify(cleanBaseline.report.diagnostics));
 
-      // Arbitrary edit to protected AGENTS.md and docs/README.md must fail TST003
+      // Arbitrary edit to protected AGENTS.md must fail TST003
       fs.writeFileSync(path.join(sandbox, "AGENTS.md"), "# AGENTS.md\n\nArbitrary unauthorized edit.\n", "utf8");
-      fs.writeFileSync(
-        path.join(sandbox, "docs", "README.md"),
-        "# Docs\n\nArbitrary unauthorized docs edit.\n",
-        "utf8"
-      );
 
       const arbitraryEdit = runDoctorJson(sandbox);
       assert.notEqual(arbitraryEdit.status, 0, "Arbitrary edit to protected AGENTS.md must fail doctor");
@@ -288,12 +277,8 @@ describe("TestProtectedTemplateSyncExemption", () => {
         arbitraryEdit.report.diagnostics.some((d) => d.code === "TST003" && d.file === "AGENTS.md"),
         `Expected TST003 for AGENTS.md, got: ${JSON.stringify(arbitraryEdit.report.diagnostics)}`
       );
-      assert.ok(
-        arbitraryEdit.report.diagnostics.some((d) => d.code === "TST003" && d.file === "docs/README.md"),
-        `Expected TST003 for docs/README.md, got: ${JSON.stringify(arbitraryEdit.report.diagnostics)}`
-      );
 
-      // Updating via harness sync (matching CLI canonical templates) must pass doctor WITHOUT HARNESS_ALLOW_PROTECTED=1
+      // Updating via harness sync (matching CLI canonical templates/AGENTS.md) must pass doctor WITHOUT HARNESS_ALLOW_PROTECTED=1
       const syncRes = runCli(sandbox, ["sync"]);
       assert.equal(syncRes.status, 0, syncRes.stderr + syncRes.stdout);
 
@@ -310,8 +295,8 @@ describe("TestProtectedTemplateSyncExemption", () => {
         "Canonical template update via harness sync must be exempt from TST003"
       );
 
-      // Staging the canonical synced files must also remain exempt from TST003
-      assert.equal(runGit(sandbox, ["add", "AGENTS.md", "docs/README.md"]).status, 0);
+      // Staging the canonical synced AGENTS.md must also remain exempt from TST003
+      assert.equal(runGit(sandbox, ["add", "AGENTS.md"]).status, 0);
       const syncedStaged = runDoctorJson(sandbox);
       assert.equal(
         syncedStaged.status,
@@ -338,9 +323,7 @@ describe("TestProtectedTemplateSyncExemption", () => {
             rootAllowlist: ["templates"],
             protectedPaths: [
               "AGENTS.md",
-              "docs/README.md",
               "templates/AGENTS.md",
-              "templates/docs/README.md",
             ],
           },
           null,

@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TEMPLATES_DIR = path.resolve(__dirname, "../templates");
-const CANONICAL_SYNCED_FILES = new Set(["AGENTS.md", "docs/README.md"]);
+const CANONICAL_SYNCED_FILES = new Set(["AGENTS.md"]);
 const ALLOWED_HARNESS_CONFIG_KEYS = new Set([
   "rootAllowlist",
   "protectedPaths",
@@ -19,19 +19,12 @@ const ALLOWED_HARNESS_CONFIG_KEYS = new Set([
 ]);
 
 export const RULES = {
-  HAR001: {
-    code: "HAR001",
-    title: "Missing core Harness directory or entry document",
-    summary:
-      "Ensures README.md, AGENTS.md, PROJECTS.md, docs/README.md, the four required docs/architecture/ files (overview.md, data-flow.md, data-model.md, invariants.md), docs/reference/INDEX.md, and the four docs/ subdirectories exist.",
-    fix: "Run `harness init` to create missing directories and baseline files.",
-  },
   SYNC001: {
     code: "SYNC001",
     title: "Template master and synced repository specification drifted",
     summary:
-      "When `templates/AGENTS.md` or `templates/docs/README.md` exist in the repository, verifies they are byte-identical to `AGENTS.md` and `docs/README.md`.",
-    fix: "Run `node ./bin/harness.js sync` to synchronize root specification files from `templates/`.",
+      "When `templates/AGENTS.md` exists in the repository, verifies it is byte-identical to `AGENTS.md`.",
+    fix: "Run `node ./bin/harness.js sync` to synchronize `AGENTS.md` from `templates/AGENTS.md`.",
   },
   CFG001: {
     code: "CFG001",
@@ -44,7 +37,7 @@ export const RULES = {
     code: "DIR001",
     title: "Unauthorized file or directory in repository root or docs/",
     summary:
-      "Enforces the directory allowlist for `docs/` (`README.md` + `architecture/`, `adr/`, `runbooks/`, `reference/`), the fixed file set inside `docs/architecture/` (`overview.md`, `data-flow.md`, `data-model.md`, `invariants.md`, and optional `deployment.md`), and repository root (standard facade docs, engineering configs, and minimal universal workspace directories; project/framework directories require `rootAllowlist` in `.agents/harness.json`). Explicitly forbids `CHANGELOG.md`, `docs/spec/`, stray binary files (`.png`, `.jpg`, `.pdf`, `.zip`, etc.), temporary scripts, and non-standard `docs/` subdirectories.",
+      "Enforces the directory allowlist for `docs/` (`adr/`, `runbooks/`, `reference/` only; no top-level files such as `docs/README.md` or non-standard subdirectories such as `docs/architecture/` or `docs/spec/`) and repository root (standard facade docs, engineering configs, and minimal universal workspace directories; project/framework directories require `rootAllowlist` in `.agents/harness.json`). Explicitly forbids `CHANGELOG.md`, `docs/spec/`, `docs/architecture/`, `docs/README.md`, stray binary files (`.png`, `.jpg`, `.pdf`, `.zip`, etc.), temporary scripts, and non-standard `docs/` subdirectories.",
     fix: "Move or remove the unauthorized file/directory, or declare project-specific root entries under `rootAllowlist` in `.agents/harness.json`.",
   },
   GIT001: {
@@ -53,13 +46,6 @@ export const RULES = {
     summary:
       "Ensures `work/` and `artifacts/` are listed in `.gitignore` so temporary execution data and verification artifacts are never committed.",
     fix: "Run `harness sync` or add `work/` and `artifacts/` to `.gitignore`.",
-  },
-  ARC001: {
-    code: "ARC001",
-    title: "Architecture document missing required Mermaid diagram or unsupported diagram type",
-    summary:
-      "`docs/architecture/overview.md` must include at least one `mermaid` `flowchart` or `graph` diagram block, and `docs/architecture/data-flow.md` must include at least one `mermaid` `sequenceDiagram`, `flowchart`, or `graph` diagram block.",
-    fix: "Add a supported ```mermaid diagram block (`flowchart`/`graph` in `overview.md`; `sequenceDiagram`/`flowchart`/`graph` in `data-flow.md`).",
   },
   ADR001: {
     code: "ADR001",
@@ -188,27 +174,15 @@ const IGNORED_WALK_DIRS = new Set([
 ]);
 
 const DEFAULT_DOCS_ALLOWED_DIRS = new Set([
-  "architecture",
   "adr",
   "runbooks",
   "reference",
 ]);
 
-const DEFAULT_ARCH_ALLOWED_FILES = new Set([
-  "overview.md",
-  "data-flow.md",
-  "data-model.md",
-  "invariants.md",
-  "deployment.md",
-  ".gitkeep",
-  ".DS_Store",
-]);
-
-const DEFAULT_DOCS_ALLOWED_FILES = new Set(["README.md", ".gitkeep", ".DS_Store"]);
+const DEFAULT_DOCS_ALLOWED_FILES = new Set([".gitkeep", ".DS_Store"]);
 
 const DEFAULT_ROOT_ALLOWED_FILES = new Set([
   "README.md",
-  "PROJECTS.md",
   "AGENTS.md",
   "CLAUDE.md",
   "LICENSE",
@@ -582,89 +556,6 @@ function stripMarkdownCodeFences(content) {
     }
   }
   return out.join("\n");
-}
-
-function extractMermaidBlocks(content) {
-  const lines = content.split(/\r?\n/);
-  const blocks = [];
-  let inFence = false;
-  let fenceChar = "";
-  let fenceLen = 0;
-  let isMermaid = false;
-  let startLine = 1;
-  let blockLines = [];
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (!inFence) {
-      const openMatch = line.match(/^\s*(`{3,}|~{3,})\s*([^\s`~]*)/);
-      if (openMatch) {
-        inFence = true;
-        fenceChar = openMatch[1][0];
-        fenceLen = openMatch[1].length;
-        isMermaid = /^mermaid$/i.test(openMatch[2]);
-        startLine = i + 1;
-        blockLines = [];
-      }
-      continue;
-    }
-
-    const closeMatch = line.match(/^\s*(`{3,}|~{3,})\s*$/);
-    if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
-      if (isMermaid) {
-        blocks.push({ startLine, lines: blockLines });
-      }
-      inFence = false;
-      fenceChar = "";
-      fenceLen = 0;
-      isMermaid = false;
-      blockLines = [];
-      continue;
-    }
-
-    if (isMermaid) {
-      blockLines.push(line);
-    }
-  }
-
-  return blocks;
-}
-
-function detectMermaidDiagramKeyword(blockLines) {
-  let idx = 0;
-  while (idx < blockLines.length && !blockLines[idx].trim()) {
-    idx++;
-  }
-  if (idx < blockLines.length && blockLines[idx].trim() === "---") {
-    idx++;
-    while (idx < blockLines.length && blockLines[idx].trim() !== "---") {
-      idx++;
-    }
-    if (idx < blockLines.length && blockLines[idx].trim() === "---") {
-      idx++;
-    }
-  }
-  let inDirective = false;
-  for (; idx < blockLines.length; idx++) {
-    const trimmed = blockLines[idx].trim();
-    if (!trimmed) continue;
-    if (inDirective) {
-      if (trimmed.includes("}%%")) {
-        inDirective = false;
-      }
-      continue;
-    }
-    if (trimmed.startsWith("%%{")) {
-      if (!trimmed.includes("}%%")) {
-        inDirective = true;
-      }
-      continue;
-    }
-    if (trimmed.startsWith("%%")) continue;
-    const kwMatch = trimmed.match(/^([A-Za-z][A-Za-z0-9_-]*)/);
-    return kwMatch ? kwMatch[1] : "";
-  }
-  return "";
 }
 
 function hasNonEmptyAdrSunsetSection(content) {
@@ -1703,43 +1594,9 @@ export function checkWorkspace(targetRoot = process.cwd()) {
   const gitWorkspaceFiles = queryGitWorkspaceFiles(targetRoot);
   const gitWorkspaceSet = Array.isArray(gitWorkspaceFiles) ? new Set(gitWorkspaceFiles) : null;
 
-  // 1. HAR001: Required directories and core entry files
-  const requiredDirs = [
-    "docs/architecture",
-    "docs/adr",
-    "docs/adr/superseded",
-    "docs/runbooks",
-    "docs/reference",
-  ];
-  for (const d of requiredDirs) {
-    const abs = path.join(targetRoot, d);
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
-      addDiag("HAR001", d, 1, `Missing required directory '${d}/'.`);
-    }
-  }
-
-  const requiredFiles = [
-    "README.md",
-    "AGENTS.md",
-    "PROJECTS.md",
-    "docs/README.md",
-    "docs/architecture/overview.md",
-    "docs/architecture/data-flow.md",
-    "docs/architecture/data-model.md",
-    "docs/architecture/invariants.md",
-    "docs/reference/INDEX.md",
-  ];
-  for (const f of requiredFiles) {
-    const abs = path.join(targetRoot, f);
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
-      addDiag("HAR001", f, 1, `Missing required entry file '${f}'.`);
-    }
-  }
-
-  // 1a. SYNC001: Ensure template masters in templates/ match root synced specification files
+  // 1a. SYNC001: Ensure templates/AGENTS.md matches root AGENTS.md
   for (const { templateRel, targetRel } of [
     { templateRel: "templates/AGENTS.md", targetRel: "AGENTS.md" },
-    { templateRel: "templates/docs/README.md", targetRel: "docs/README.md" },
   ]) {
     const templateAbs = path.join(targetRoot, templateRel);
     if (!fs.existsSync(templateAbs) || !fs.statSync(templateAbs).isFile()) {
@@ -1752,7 +1609,7 @@ export function checkWorkspace(targetRoot = process.cwd()) {
         targetRel,
         1,
         `Synced specification '${targetRel}' is missing while template master '${templateRel}' exists.`,
-        "Run `node ./bin/harness.js sync` to synchronize root specification files from `templates/`."
+        "Run `node ./bin/harness.js sync` to synchronize `AGENTS.md` from `templates/AGENTS.md`."
       );
       continue;
     }
@@ -1764,7 +1621,7 @@ export function checkWorkspace(targetRoot = process.cwd()) {
         targetRel,
         1,
         `Specification '${targetRel}' has drifted from template master '${templateRel}'.`,
-        "Run `node ./bin/harness.js sync` to synchronize root specification files from `templates/`."
+        "Run `node ./bin/harness.js sync` to synchronize `AGENTS.md` from `templates/AGENTS.md`."
       );
     }
   }
@@ -1797,12 +1654,14 @@ export function checkWorkspace(targetRoot = process.cwd()) {
           const fixMsg =
             entry.name === "spec"
               ? "Migrate any unimplemented specs to GitHub Issues and remove 'docs/spec/'."
-              : `Move research/reference documents into 'docs/reference/' (and register in 'docs/reference/INDEX.md') or remove '${relEntry}/'.`;
+              : entry.name === "architecture"
+                ? "Remove 'docs/architecture/'; store decisions in 'docs/adr/', procedures in 'docs/runbooks/', or static external material in 'docs/reference/'."
+                : `Move research/reference documents into 'docs/reference/' (and register in 'docs/reference/INDEX.md') or remove '${relEntry}/'.`;
           addDiag(
             "DIR001",
             relEntry,
             1,
-            `Unauthorized directory '${relEntry}/' inside 'docs/'; only the 4 standard subdirectories ('architecture/', 'adr/', 'runbooks/', 'reference/') are allowed.`,
+            `Unauthorized directory '${relEntry}/' inside 'docs/'; only the 3 standard subdirectories ('adr/', 'runbooks/', 'reference/') are allowed.`,
             fixMsg
           );
         }
@@ -1811,36 +1670,8 @@ export function checkWorkspace(targetRoot = process.cwd()) {
           "DIR001",
           relEntry,
           1,
-          `Unauthorized top-level file '${relEntry}' inside 'docs/'; only 'docs/README.md' is allowed directly under 'docs/'.`,
-          `Move '${relEntry}' into the appropriate 'docs/' subdirectory ('architecture/', 'adr/', 'runbooks/', or 'reference/').`
-        );
-      }
-    }
-  }
-
-  // 1c. DIR001: Strict fixed-slot file allowlist inside docs/architecture/
-  const archDir = path.join(targetRoot, "docs/architecture");
-  if (fs.existsSync(archDir) && fs.statSync(archDir).isDirectory()) {
-    for (const entry of fs.readdirSync(archDir, { withFileTypes: true })) {
-      if (entry.name === ".DS_Store" || entry.name === ".gitkeep") continue;
-      const relEntry = `docs/architecture/${entry.name}`;
-      if (isGitIgnored(targetRoot, relEntry, gitignorePatterns)) continue;
-
-      if (entry.isDirectory()) {
-        addDiag(
-          "DIR001",
-          relEntry,
-          1,
-          `Unauthorized subdirectory '${relEntry}/' inside 'docs/architecture/'; only the fixed files ('overview.md', 'data-flow.md', 'data-model.md', 'invariants.md', and optional 'deployment.md') are allowed.`,
-          `Consolidate architectural facts into 'overview.md', 'data-flow.md', 'data-model.md', 'invariants.md', or 'deployment.md' and remove '${relEntry}/'.`
-        );
-      } else if (!DEFAULT_ARCH_ALLOWED_FILES.has(entry.name)) {
-        addDiag(
-          "DIR001",
-          relEntry,
-          1,
-          `Unauthorized file '${relEntry}' inside 'docs/architecture/'; only the fixed files ('overview.md', 'data-flow.md', 'data-model.md', 'invariants.md', and optional 'deployment.md') are allowed.`,
-          `Consolidate architectural facts into 'overview.md', 'data-flow.md', 'data-model.md', 'invariants.md', or 'deployment.md' (or move static external material to 'docs/reference/') and remove '${relEntry}'.`
+          `Unauthorized top-level file '${relEntry}' inside 'docs/'; files must live in 'docs/adr/', 'docs/runbooks/', or 'docs/reference/'.`,
+          `Move '${relEntry}' into 'docs/adr/', 'docs/runbooks/', or 'docs/reference/', or remove it.`
         );
       }
     }
@@ -1910,47 +1741,6 @@ export function checkWorkspace(targetRoot = process.cwd()) {
           1,
           `Sandbox directory '${sandbox}' is not ignored in .gitignore.`
         );
-      }
-    }
-  }
-
-  // 3. ARC001: docs/architecture/overview.md and docs/architecture/data-flow.md must each contain a supported mermaid diagram
-  const archDiagramRules = [
-    {
-      relPath: "docs/architecture/overview.md",
-      allowedKeywords: new Set(["flowchart", "graph"]),
-      allowedLabel: "flowchart or graph",
-    },
-    {
-      relPath: "docs/architecture/data-flow.md",
-      allowedKeywords: new Set(["sequenceDiagram", "flowchart", "graph"]),
-      allowedLabel: "sequenceDiagram, flowchart, or graph",
-    },
-  ];
-  for (const { relPath: archRel, allowedKeywords, allowedLabel } of archDiagramRules) {
-    const archPath = path.join(targetRoot, archRel);
-    if (fs.existsSync(archPath) && fs.statSync(archPath).isFile()) {
-      const archContent = fs.readFileSync(archPath, "utf8");
-      const mermaidBlocks = extractMermaidBlocks(archContent);
-      if (mermaidBlocks.length < 1) {
-        addDiag(
-          "ARC001",
-          archRel,
-          1,
-          `Expected at least 1 Mermaid diagram in '${archRel}' (found ${mermaidBlocks.length}).`
-        );
-      } else {
-        const keywords = mermaidBlocks.map((b) => detectMermaidDiagramKeyword(b.lines));
-        const hasSupportedType = keywords.some((kw) => allowedKeywords.has(kw));
-        if (!hasSupportedType) {
-          const foundDesc = keywords.filter(Boolean).join(", ") || "empty";
-          addDiag(
-            "ARC001",
-            archRel,
-            mermaidBlocks[0].startLine,
-            `Mermaid diagram in '${archRel}' must use ${allowedLabel} (found: ${foundDesc}).`
-          );
-        }
       }
     }
   }

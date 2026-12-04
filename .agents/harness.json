@@ -5,9 +5,7 @@
   ],
   "protectedPaths": [
     "AGENTS.md",
-    "docs/README.md",
-    "templates/AGENTS.md",
-    "templates/docs/README.md"
+    "templates/AGENTS.md"
   ],
   "architecture": {
     "layers": [

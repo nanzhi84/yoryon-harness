@@ -8,7 +8,7 @@ One-line description of what this project does.
 harness doctor
 ```
 
-## Learn more
+## Docs
 
-- [AGENTS.md](AGENTS.md) · [PROJECTS.md](PROJECTS.md)
-- [docs/README.md](docs/README.md) · [docs/architecture/overview.md](docs/architecture/overview.md)
+- [AGENTS.md](AGENTS.md)
+- [docs/adr/](docs/adr/) · [docs/runbooks/](docs/runbooks/) · [docs/reference/INDEX.md](docs/reference/INDEX.md)
