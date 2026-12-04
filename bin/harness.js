@@ -15,9 +15,9 @@ Usage:
 
 Commands:
   init [--force]                                Initialize Universal Harness directories & docs in current repo
-  sync                                          Sync latest AGENTS.md and .agents/hooks.json hooks
+  sync [--force]                                Ensure required dirs, .gitignore, and hooks (preserves AGENTS.md unless --force)
   doctor [--json]                               Check directory conventions, doc/text rules, test contracts, and dead links
-  rule [--all | <CODE>]                         Explain Harness check rules (SYNC001, CFG001, DIR001, GIT001, ADR001/002, REF001/002, LNK001/002, VOX001, SUP001, TST001-004, MTX001, AST001/002)
+  rule [--all | <CODE>]                         Explain Harness check rules (CFG001, DIR001, GIT001, ADR001/002, REF001/002, LNK001/002, VOX001, SUP001, TST001-004, MTX001, AST001/002)
   hook install [--git] [--agents]               Install Git pre-commit & reference-transaction hooks and/or .agents/hooks.json PreToolUse & Stop hooks
   hook run [--agent] [--staged]                 Execute TTL sandbox & worktree cleanup + doctor + static typecheck & incremental format check
   hook pre-tool                                 Execute Antigravity PreToolUse watchdog & timeout enforcement check
@@ -56,7 +56,8 @@ async function main() {
     }
 
     case "sync": {
-      runSync(cwd);
+      const force = args.includes("--force");
+      runSync(cwd, { force });
       break;
     }
 

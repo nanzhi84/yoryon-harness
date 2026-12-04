@@ -840,9 +840,9 @@ describe("TestPythonTestClassNaming", () => {
 });
 
 describe("TestLeanDocsEnforcement", () => {
-  it("test_har001_and_arc001_are_not_registered_or_emitted_on_minimal_repo", () => {
-    withInitializedSandbox("lean-docs-no-har-arc-", (sandbox) => {
-      // Remove optional entry files and docs directory; only GIT001/DIR001 etc. may apply, never HAR001 or ARC001
+  it("test_har001_arc001_and_sync001_are_not_registered_or_emitted_on_minimal_repo", () => {
+    withInitializedSandbox("lean-docs-no-har-arc-sync-", (sandbox) => {
+      // Remove optional entry files and docs directory; only GIT001/DIR001 etc. may apply, never HAR001/ARC001/SYNC001
       fs.rmSync(path.join(sandbox, "README.md"), { force: true });
       fs.rmSync(path.join(sandbox, "AGENTS.md"), { force: true });
       fs.rmSync(path.join(sandbox, "docs"), { recursive: true, force: true });
@@ -851,21 +851,21 @@ describe("TestLeanDocsEnforcement", () => {
       assert.equal(res.status, 0, JSON.stringify(res.report.diagnostics));
       assert.equal(res.report.ok, true);
       assert.equal(
-        res.report.diagnostics.some((d) => d.code === "HAR001" || d.code === "ARC001"),
+        res.report.diagnostics.some((d) => ["HAR001", "ARC001", "SYNC001"].includes(d.code)),
         false,
-        `HAR001/ARC001 must never be emitted, got: ${JSON.stringify(res.report.diagnostics)}`
+        `HAR001/ARC001/SYNC001 must never be emitted, got: ${JSON.stringify(res.report.diagnostics)}`
       );
 
-      for (const removedCode of ["HAR001", "ARC001"]) {
+      for (const removedCode of ["HAR001", "ARC001", "SYNC001"]) {
         const ruleRes = runCli(sandbox, ["rule", removedCode]);
         assert.notEqual(ruleRes.status, 0, `Removed rule ${removedCode} must not be registered`);
       }
     });
   });
 
-  it("test_dir001_allows_three_docs_subdirs_and_rejects_architecture_and_docs_readme", () => {
+  it("test_dir001_allows_three_docs_subdirs_and_legacy_projects_md_while_rejecting_architecture_and_docs_readme", () => {
     withInitializedSandbox("lean-docs-dir001-", (sandbox) => {
-      // Valid files under adr/, runbooks/, reference/ pass cleanly
+      // Valid files under adr/, runbooks/, reference/ and legacy root PROJECTS.md pass cleanly
       fs.writeFileSync(
         path.join(sandbox, "docs", "adr", "0001-adopt-esm.md"),
         "# 0001 Adopt ESM\n\nStatus: Accepted\n",
@@ -876,6 +876,7 @@ describe("TestLeanDocsEnforcement", () => {
         "# Release\n\nRun checks.\n",
         "utf8"
       );
+      fs.writeFileSync(path.join(sandbox, "PROJECTS.md"), "# Legacy Projects\n", "utf8");
       const valid = runDoctorJson(sandbox);
       assert.equal(valid.status, 0, JSON.stringify(valid.report.diagnostics));
       assert.deepEqual(valid.report.diagnostics, []);

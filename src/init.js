@@ -124,10 +124,11 @@ export function runInit(targetRoot = process.cwd(), options = {}) {
 }
 
 /**
- * `harness sync`: Upgrade only the universal specification file (`AGENTS.md`)
- * and ensure required directories + `.gitignore` rules exist, without touching project-specific docs.
+ * `harness sync`: Ensure required directories, `.gitignore` rules, and Git/agent hooks are up to date.
+ * Preserves an existing custom `AGENTS.md` unless `options.force` is true (creates starter if missing).
  */
-export function runSync(targetRoot = process.cwd()) {
+export function runSync(targetRoot = process.cwd(), options = {}) {
+  const { force = false } = options;
   const actions = [];
 
   for (const dir of REQUIRED_DIRS) {
@@ -138,11 +139,8 @@ export function runSync(targetRoot = process.cwd()) {
     }
   }
 
-  const universalFiles = ["AGENTS.md"];
-  for (const relPath of universalFiles) {
-    copyTemplateFile(relPath, targetRoot, { overwrite: true });
-    actions.push(`synced  ${relPath}`);
-  }
+  const res = copyTemplateFile("AGENTS.md", targetRoot, { overwrite: Boolean(force) });
+  actions.push(`${res.status.padEnd(7)} ${res.relPath}`);
 
   if (ensureGitignore(targetRoot)) {
     actions.push("merged  .gitignore (work/, artifacts/)");

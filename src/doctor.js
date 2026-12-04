@@ -1,11 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const TEMPLATES_DIR = path.resolve(__dirname, "../templates");
-const CANONICAL_SYNCED_FILES = new Set(["AGENTS.md"]);
 const ALLOWED_HARNESS_CONFIG_KEYS = new Set([
   "rootAllowlist",
   "protectedPaths",
@@ -19,13 +15,6 @@ const ALLOWED_HARNESS_CONFIG_KEYS = new Set([
 ]);
 
 export const RULES = {
-  SYNC001: {
-    code: "SYNC001",
-    title: "Template master and synced repository specification drifted",
-    summary:
-      "When `templates/AGENTS.md` exists in the repository, verifies it is byte-identical to `AGENTS.md`.",
-    fix: "Run `node ./bin/harness.js sync` to synchronize `AGENTS.md` from `templates/AGENTS.md`.",
-  },
   CFG001: {
     code: "CFG001",
     title: "Invalid .agents/harness.json configuration syntax or schema",
@@ -183,6 +172,7 @@ const DEFAULT_DOCS_ALLOWED_FILES = new Set([".gitkeep", ".DS_Store"]);
 
 const DEFAULT_ROOT_ALLOWED_FILES = new Set([
   "README.md",
+  "PROJECTS.md",
   "AGENTS.md",
   "CLAUDE.md",
   "LICENSE",
@@ -1594,39 +1584,7 @@ export function checkWorkspace(targetRoot = process.cwd()) {
   const gitWorkspaceFiles = queryGitWorkspaceFiles(targetRoot);
   const gitWorkspaceSet = Array.isArray(gitWorkspaceFiles) ? new Set(gitWorkspaceFiles) : null;
 
-  // 1a. SYNC001: Ensure templates/AGENTS.md matches root AGENTS.md
-  for (const { templateRel, targetRel } of [
-    { templateRel: "templates/AGENTS.md", targetRel: "AGENTS.md" },
-  ]) {
-    const templateAbs = path.join(targetRoot, templateRel);
-    if (!fs.existsSync(templateAbs) || !fs.statSync(templateAbs).isFile()) {
-      continue;
-    }
-    const targetAbs = path.join(targetRoot, targetRel);
-    if (!fs.existsSync(targetAbs) || !fs.statSync(targetAbs).isFile()) {
-      addDiag(
-        "SYNC001",
-        targetRel,
-        1,
-        `Synced specification '${targetRel}' is missing while template master '${templateRel}' exists.`,
-        "Run `node ./bin/harness.js sync` to synchronize `AGENTS.md` from `templates/AGENTS.md`."
-      );
-      continue;
-    }
-    const templateBuf = fs.readFileSync(templateAbs);
-    const targetBuf = fs.readFileSync(targetAbs);
-    if (!templateBuf.equals(targetBuf)) {
-      addDiag(
-        "SYNC001",
-        targetRel,
-        1,
-        `Specification '${targetRel}' has drifted from template master '${templateRel}'.`,
-        "Run `node ./bin/harness.js sync` to synchronize `AGENTS.md` from `templates/AGENTS.md`."
-      );
-    }
-  }
-
-  // 1b. DIR001 (PROP-09): Repository root & docs/ allowlist guard
+  // 1. DIR001 (PROP-09): Repository root & docs/ allowlist guard
   const sharedRootEntries = Array.isArray(harnessConfig.worktreeSharedPaths)
     ? harnessConfig.worktreeSharedPaths
         .map((s) => String(s).trim().replace(/^\/+|\/+$/g, "").split("/")[0])
@@ -2554,7 +2512,6 @@ export function checkWorkspace(targetRoot = process.cwd()) {
         if (f) changedSet.add(f.split(path.sep).join("/"));
       }
     }
-    const stagedSet = new Set();
     const diffCached = spawnSync(
       "git",
       ["-c", "core.quotePath=false", "diff", "--name-only", "--cached", "-z"],
@@ -2563,9 +2520,7 @@ export function checkWorkspace(targetRoot = process.cwd()) {
     if (diffCached.status === 0 && diffCached.stdout) {
       for (const f of diffCached.stdout.split("\0")) {
         if (f) {
-          const norm = f.split(path.sep).join("/");
-          changedSet.add(norm);
-          stagedSet.add(norm);
+          changedSet.add(f.split(path.sep).join("/"));
         }
       }
     }
@@ -2583,50 +2538,6 @@ export function checkWorkspace(targetRoot = process.cwd()) {
     for (const changedFile of changedSet) {
       const matchedPattern = protectedPaths.find((pat) => matchGlob(changedFile, pat));
       if (!matchedPattern) continue;
-
-      if (CANONICAL_SYNCED_FILES.has(changedFile)) {
-        const canonicalPath = path.join(TEMPLATES_DIR, changedFile);
-        const diskPath = path.join(targetRoot, changedFile);
-        let canonicalBuf = null;
-        let diskBuf = null;
-        if (fs.existsSync(canonicalPath) && fs.existsSync(diskPath)) {
-          try {
-            if (fs.statSync(canonicalPath).isFile() && fs.statSync(diskPath).isFile()) {
-              canonicalBuf = fs.readFileSync(canonicalPath);
-              diskBuf = fs.readFileSync(diskPath);
-            }
-          } catch (err) {
-            if (err instanceof ReferenceError || err instanceof TypeError || !err?.code) {
-              throw err;
-            }
-          }
-        }
-        if (canonicalBuf && diskBuf && diskBuf.equals(canonicalBuf)) {
-          let stagedMatches = true;
-          if (stagedSet.has(changedFile)) {
-            const showOpts = {
-              cwd: targetRoot,
-              timeout: 5000,
-              maxBuffer: 20 * 1024 * 1024,
-            };
-            let stagedRes = null;
-            try {
-              stagedRes = spawnSync("git", ["show", `:${changedFile}`], showOpts);
-            } catch (err) {
-              if (err instanceof ReferenceError || err instanceof TypeError) throw err;
-            }
-            stagedMatches = Boolean(
-              stagedRes &&
-                stagedRes.status === 0 &&
-                Buffer.isBuffer(stagedRes.stdout) &&
-                stagedRes.stdout.equals(canonicalBuf)
-            );
-          }
-          if (stagedMatches) {
-            continue;
-          }
-        }
-      }
 
       if (changedFile === ".agents/hooks.json") {
         const hooksPath = path.join(targetRoot, ".agents", "hooks.json");

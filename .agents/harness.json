@@ -3,10 +3,6 @@
     "templates",
     ".github"
   ],
-  "protectedPaths": [
-    "AGENTS.md",
-    "templates/AGENTS.md"
-  ],
   "architecture": {
     "layers": [
       {

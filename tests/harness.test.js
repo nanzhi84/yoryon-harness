@@ -1493,9 +1493,9 @@ describe("TestChangelogForbiddenContract", () => {
 });
 
 describe("TestLeanDocsAndRemovedRulesContract", () => {
-  it("test_har001_and_arc001_are_removed_from_rules_and_cli_help", () => {
+  it("test_har001_arc001_and_sync001_are_removed_from_rules_and_cli_help", () => {
     withInitializedSandbox("removed-rules-cli", (sandboxRoot) => {
-      for (const removedCode of ["HAR001", "ARC001"]) {
+      for (const removedCode of ["HAR001", "ARC001", "SYNC001"]) {
         const res = runCli(sandboxRoot, ["rule", removedCode]);
         assert.notEqual(
           res.status,
@@ -1506,17 +1506,27 @@ describe("TestLeanDocsAndRemovedRulesContract", () => {
 
       const ruleAllRes = runCli(sandboxRoot, ["rule", "--all"]);
       assert.equal(ruleAllRes.status, 0, ruleAllRes.stderr);
-      assert.equal(ruleAllRes.stdout.includes("HAR001"), false, "rule --all must not contain HAR001");
-      assert.equal(ruleAllRes.stdout.includes("ARC001"), false, "rule --all must not contain ARC001");
+      for (const removedCode of ["HAR001", "ARC001", "SYNC001"]) {
+        assert.equal(
+          ruleAllRes.stdout.includes(removedCode),
+          false,
+          `rule --all must not contain ${removedCode}`
+        );
+      }
 
       const helpRes = runCli(sandboxRoot, ["help"]);
       assert.equal(helpRes.status, 0, helpRes.stderr);
-      assert.equal(helpRes.stdout.includes("HAR001"), false, "help output must not contain HAR001");
-      assert.equal(helpRes.stdout.includes("ARC001"), false, "help output must not contain ARC001");
+      for (const removedToken of ["HAR001", "ARC001", "SYNC001", "docs/README.md"]) {
+        assert.equal(
+          helpRes.stdout.includes(removedToken),
+          false,
+          `help output must not contain ${removedToken}`
+        );
+      }
       assert.equal(
-        helpRes.stdout.includes("docs/README.md"),
-        false,
-        "help output must not mention docs/README.md"
+        helpRes.stdout.includes("sync [--force]"),
+        true,
+        "help output must document sync [--force]"
       );
     });
   });
@@ -1593,22 +1603,19 @@ describe("TestLeanDocsAndRemovedRulesContract", () => {
     });
   });
 
-  it("test_doctor_with_undeclared_root_projects_md_fails_with_dir001", () => {
-    withInitializedSandbox("lean-docs-reject-projects-md", (sandboxRoot) => {
+  it("test_doctor_allows_legacy_root_projects_md_without_dir001", () => {
+    withInitializedSandbox("lean-docs-allow-legacy-projects-md", (sandboxRoot) => {
       fs.writeFileSync(path.join(sandboxRoot, "PROJECTS.md"), "# Projects\n", "utf8");
 
       const doctorRes = runCli(sandboxRoot, ["doctor", "--json"]);
-      assert.notEqual(
+      assert.equal(
         doctorRes.status,
         0,
-        "harness doctor must fail when undeclared PROJECTS.md exists in repository root"
+        `Legacy root PROJECTS.md must remain allowed by DIR001, got: ${doctorRes.stdout || doctorRes.stderr}`
       );
       const report = JSON.parse(doctorRes.stdout);
-      assert.equal(report.ok, false);
-      assert.ok(
-        report.diagnostics.some((d) => d.code === "DIR001" && d.file === "PROJECTS.md"),
-        `Expected DIR001 pointing to PROJECTS.md, got: ${JSON.stringify(report.diagnostics)}`
-      );
+      assert.equal(report.ok, true);
+      assert.deepEqual(report.diagnostics, []);
     });
   });
 });

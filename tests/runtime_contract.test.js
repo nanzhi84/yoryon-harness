@@ -378,7 +378,7 @@ describe("TestRuntimeDependencyContract", () => {
 });
 
 describe("TestRepoDogfoodingConfig", () => {
-  it("test_repo_config_declares_allowlist_protected_paths_and_architecture_rules", () => {
+  it("test_repo_config_declares_allowlist_and_architecture_rules_without_locking_agents_md", () => {
     const configPath = path.join(REPO_ROOT, ".agents", "harness.json");
     const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
 
@@ -386,23 +386,11 @@ describe("TestRepoDogfoodingConfig", () => {
     assert.ok(config.rootAllowlist.includes(".github"), 'rootAllowlist must include ".github"');
     assert.ok(config.rootAllowlist.includes("templates"), 'rootAllowlist must include "templates"');
 
-    assert.ok(Array.isArray(config.protectedPaths), "protectedPaths must be an array");
-    for (const requiredProtected of [
-      "AGENTS.md",
-      "templates/AGENTS.md",
-    ]) {
-      assert.ok(
-        config.protectedPaths.includes(requiredProtected),
-        `protectedPaths must cover ${requiredProtected}, got: ${JSON.stringify(config.protectedPaths)}`
-      );
-    }
-    for (const removedProtected of ["docs/README.md", "templates/docs/README.md"]) {
-      assert.equal(
-        config.protectedPaths.includes(removedProtected),
-        false,
-        `protectedPaths must NOT include removed ${removedProtected}, got: ${JSON.stringify(config.protectedPaths)}`
-      );
-    }
+    assert.equal(
+      config.protectedPaths,
+      undefined,
+      `This repo must not lock AGENTS.md via protectedPaths, got: ${JSON.stringify(config.protectedPaths)}`
+    );
 
     assert.ok(
       Array.isArray(config.architecture?.coreCleanliness) &&
@@ -544,6 +532,19 @@ describe("TestRepositoryHygieneAndCi", () => {
         `Removed shell doc stub '${removedPath}' must not exist`
       );
     }
+  });
+
+  it("test_starter_agents_template_is_repo_agnostic_while_root_agents_is_custom", () => {
+    const starterAgents = fs.readFileSync(path.join(REPO_ROOT, "templates", "AGENTS.md"), "utf8");
+    const repoAgents = fs.readFileSync(path.join(REPO_ROOT, "AGENTS.md"), "utf8");
+    assert.match(starterAgents, /harness doctor/);
+    assert.equal(
+      starterAgents.includes("./bin/harness.js"),
+      false,
+      "templates/AGENTS.md must be a repo-agnostic starter without repo-specific ./bin/harness.js"
+    );
+    assert.match(repoAgents, /npm test/);
+    assert.match(repoAgents, /node \.\/bin\/harness\.js doctor/);
   });
 
   it("test_ci_workflow_exists_and_runs_tests_and_doctor", () => {
