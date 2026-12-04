@@ -1,6 +1,22 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const TEMPLATES_DIR = path.resolve(__dirname, "../templates");
+const CANONICAL_SYNCED_FILES = new Set(["AGENTS.md", "docs/README.md"]);
+const ALLOWED_HARNESS_CONFIG_KEYS = new Set([
+  "rootAllowlist",
+  "protectedPaths",
+  "protectedMatrices",
+  "worktreeSharedPaths",
+  "architecture",
+  "worktreeAgents",
+  "worktreeContainers",
+  "projectRegistryDirs",
+  "worktreeCooldownMs",
+]);
 
 export const RULES = {
   HAR001: {
@@ -9,6 +25,20 @@ export const RULES = {
     summary:
       "Ensures README.md, AGENTS.md, PROJECTS.md, docs/README.md, the four required docs/architecture/ files (overview.md, data-flow.md, data-model.md, invariants.md), docs/reference/INDEX.md, and the four docs/ subdirectories exist.",
     fix: "Run `harness init` to create missing directories and baseline files.",
+  },
+  SYNC001: {
+    code: "SYNC001",
+    title: "Template master and synced repository specification drifted",
+    summary:
+      "When `templates/AGENTS.md` or `templates/docs/README.md` exist in the repository, verifies they are byte-identical to `AGENTS.md` and `docs/README.md`.",
+    fix: "Run `node ./bin/harness.js sync` to synchronize root specification files from `templates/`.",
+  },
+  CFG001: {
+    code: "CFG001",
+    title: "Invalid .agents/harness.json configuration syntax or schema",
+    summary:
+      "Validates `.agents/harness.json` JSON syntax, top-level key allowlist, field types, and RegExp syntax in `architecture.coreCleanliness.forbiddenPatterns`.",
+    fix: "Fix the JSON syntax, unknown top-level keys, wrong field types, or invalid RegExp patterns in `.agents/harness.json`.",
   },
   DIR001: {
     code: "DIR001",
@@ -26,31 +56,38 @@ export const RULES = {
   },
   ARC001: {
     code: "ARC001",
-    title: "Architecture document missing required Mermaid diagram",
+    title: "Architecture document missing required Mermaid diagram or unsupported diagram type",
     summary:
-      "`docs/architecture/overview.md` must include at least one `mermaid` diagram block (module boundary / context flowchart) and `docs/architecture/data-flow.md` must include at least one `mermaid` diagram block (core execution / data flow diagram).",
-    fix: "Add at least one ```mermaid block to both `docs/architecture/overview.md` and `docs/architecture/data-flow.md`.",
+      "`docs/architecture/overview.md` must include at least one `mermaid` `flowchart` or `graph` diagram block, and `docs/architecture/data-flow.md` must include at least one `mermaid` `sequenceDiagram`, `flowchart`, or `graph` diagram block.",
+    fix: "Add a supported ```mermaid diagram block (`flowchart`/`graph` in `overview.md`; `sequenceDiagram`/`flowchart`/`graph` in `data-flow.md`).",
   },
   ADR001: {
     code: "ADR001",
-    title: "Invalid ADR filename convention",
+    title: "Invalid or duplicate ADR filename convention",
     summary:
-      "ADR documents in `docs/adr/` and `docs/adr/superseded/` must use a 4-digit prefix: `NNNN-<slug>.md`.",
-    fix: "Rename the file to `NNNN-<slug>.md` (e.g., `0001-use-postgres.md`) or create ADRs with `harness adr new`.",
+      "ADR documents in `docs/adr/` and `docs/adr/superseded/` must use a unique 4-digit prefix: `NNNN-<slug>.md`.",
+    fix: "Rename the file to a unique `NNNN-<slug>.md` (e.g., `0001-use-postgres.md`) or create ADRs with `harness adr new`.",
   },
   ADR002: {
     code: "ADR002",
-    title: "ADR lifecycle status and directory placement mismatch",
+    title: "ADR lifecycle status, sunset note, or directory placement mismatch",
     summary:
-      "ADRs marked `Superseded` must be archived in `docs/adr/superseded/` with a failure/sunset explanation, while active ADRs stay in `docs/adr/`.",
-    fix: "Run `harness adr supersede <old-id> <new-id>` or move the superseded ADR to `docs/adr/superseded/`.",
+      "ADRs marked `Superseded` must be archived in `docs/adr/superseded/` with both a `Superseded by` reference and a non-empty `## 失效说明` or `## Superseded Note` section, while active ADRs stay in `docs/adr/`.",
+    fix: "Run `harness adr supersede <old-id> <new-id>` or ensure the archived ADR has `Superseded by` metadata and a non-empty `## 失效说明` / `## Superseded Note` section.",
   },
   REF001: {
     code: "REF001",
-    title: "Unindexed file in docs/reference/",
+    title: "Unindexed file in docs/reference/ or malformed 3-column INDEX.md table",
     summary:
-      "Every file stored in `docs/reference/` (except `INDEX.md`) must be registered in the 3-column `docs/reference/INDEX.md` table.",
-    fix: "Add an entry (`| 文件路径 | 来源链接 / 背景说明 | 备注 |`) in `docs/reference/INDEX.md`.",
+      "Every file stored in `docs/reference/` (except `INDEX.md`) must be registered in column 1 of a strict 3-column Markdown table in `docs/reference/INDEX.md`.",
+    fix: "Maintain a 3-column table (`| 文件路径 | 来源链接 / 背景说明 | 备注 |`) in `docs/reference/INDEX.md` with every reference file listed in column 1.",
+  },
+  REF002: {
+    code: "REF002",
+    title: "In-place modification of frozen docs/reference/ file",
+    summary:
+      "Blocks in-place modifications to already-committed files under `docs/reference/` (excluding `docs/reference/INDEX.md`) across staged and unstaged Git diffs.",
+    fix: "Revert the in-place edit (`git checkout HEAD -- <path>`) and add a new supplement file registered in `docs/reference/INDEX.md`, or set `HARNESS_ALLOW_PROTECTED=1` for authorized maintenance.",
   },
   LNK001: {
     code: "LNK001",
@@ -91,7 +128,7 @@ export const RULES = {
     code: "TST002",
     title: "Forbidden mocking or monkeypatching of business logic in tests",
     summary:
-      "Detects mocking frameworks and attribute monkeypatching (`unittest.mock`, `MagicMock`, `AsyncMock`, `@patch`, `mocker.patch`, `monkeypatch.setattr`, `jest.mock`, `vi.mock`, `sinon.stub`) in `tests/`. Environment variable overrides like `monkeypatch.setenv` / `monkeypatch.delenv` are allowed.",
+      "Detects mocking frameworks and attribute monkeypatching (`unittest.mock`, `from unittest import mock`, `MagicMock`, `AsyncMock`, `@patch`, `mocker.patch`, `monkeypatch.setattr`, `node:test` `mock`, `jest.mock`, `vi.mock`, `sinon.stub`) in `tests/`. Environment variable overrides like `monkeypatch.setenv` / `monkeypatch.delenv` are allowed.",
     fix: "Replace mocks/stubs with real black-box fixtures or local test servers, or add `# harness-ignore TST002: <reason>` (or `// harness-ignore TST002: <reason>`) if justified.",
   },
   TST003: {
@@ -309,17 +346,554 @@ const DEFAULT_ROOT_ALLOWED_DIRS = new Set([
   "dist",
 ]);
 
-export function loadHarnessConfig(targetRoot = process.cwd()) {
+function isPlainObject(val) {
+  return val !== null && typeof val === "object" && !Array.isArray(val);
+}
+
+function isStringArray(val) {
+  return Array.isArray(val) && val.every((item) => typeof item === "string");
+}
+
+function loadAndValidateHarnessConfig(targetRoot = process.cwd()) {
   const configPath = path.join(targetRoot, ".agents", "harness.json");
-  try {
-    if (fs.existsSync(configPath) && fs.statSync(configPath).isFile()) {
-      const parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
-      return parsed && typeof parsed === "object" ? parsed : {};
-    }
-  } catch {
-    // Ignore malformed .agents/harness.json
+  const issues = [];
+  if (!fs.existsSync(configPath)) {
+    return { config: {}, issues };
   }
-  return {};
+  if (!fs.statSync(configPath).isFile()) {
+    issues.push("'.agents/harness.json' must be a regular file.");
+    return { config: {}, issues };
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+  } catch (err) {
+    issues.push(`Malformed JSON in '.agents/harness.json': ${err.message}`);
+    return { config: {}, issues };
+  }
+
+  if (!isPlainObject(parsed)) {
+    issues.push("'.agents/harness.json' must contain a JSON object at top level.");
+    return { config: {}, issues };
+  }
+
+  for (const key of Object.keys(parsed)) {
+    if (!ALLOWED_HARNESS_CONFIG_KEYS.has(key)) {
+      issues.push(
+        `Unknown top-level key '${key}' in '.agents/harness.json'. Allowed keys: ${[...ALLOWED_HARNESS_CONFIG_KEYS].join(", ")}.`
+      );
+    }
+  }
+
+  const stringListKeys = [
+    "rootAllowlist",
+    "protectedPaths",
+    "worktreeSharedPaths",
+    "worktreeContainers",
+    "projectRegistryDirs",
+  ];
+  for (const key of stringListKeys) {
+    if (parsed[key] !== undefined && !isStringArray(parsed[key])) {
+      issues.push(`Field '${key}' in '.agents/harness.json' must be an array of strings.`);
+    }
+  }
+
+  if (parsed.worktreeCooldownMs !== undefined) {
+    const v = parsed.worktreeCooldownMs;
+    if (typeof v !== "number" || !Number.isFinite(v) || v < 0) {
+      issues.push(
+        "Field 'worktreeCooldownMs' in '.agents/harness.json' must be a non-negative finite number."
+      );
+    }
+  }
+
+  if (parsed.protectedMatrices !== undefined) {
+    if (!Array.isArray(parsed.protectedMatrices)) {
+      issues.push("Field 'protectedMatrices' in '.agents/harness.json' must be an array.");
+    } else {
+      parsed.protectedMatrices.forEach((entry, idx) => {
+        if (!isPlainObject(entry)) {
+          issues.push(`'protectedMatrices[${idx}]' in '.agents/harness.json' must be an object.`);
+          return;
+        }
+        if (typeof entry.path !== "string" || !entry.path.trim()) {
+          issues.push(
+            `'protectedMatrices[${idx}].path' in '.agents/harness.json' must be a non-empty string.`
+          );
+        }
+        if (!isStringArray(entry.immutableColumns)) {
+          issues.push(
+            `'protectedMatrices[${idx}].immutableColumns' in '.agents/harness.json' must be an array of strings.`
+          );
+        }
+      });
+    }
+  }
+
+  if (parsed.worktreeAgents !== undefined) {
+    if (!Array.isArray(parsed.worktreeAgents)) {
+      issues.push("Field 'worktreeAgents' in '.agents/harness.json' must be an array.");
+    } else {
+      parsed.worktreeAgents.forEach((entry, idx) => {
+        if (!isPlainObject(entry)) {
+          issues.push(`'worktreeAgents[${idx}]' in '.agents/harness.json' must be an object.`);
+          return;
+        }
+        if (entry.agent !== undefined && typeof entry.agent !== "string") {
+          issues.push(`'worktreeAgents[${idx}].agent' in '.agents/harness.json' must be a string.`);
+        }
+        if (
+          entry.worktreeContainers !== undefined &&
+          !isStringArray(entry.worktreeContainers)
+        ) {
+          issues.push(
+            `'worktreeAgents[${idx}].worktreeContainers' in '.agents/harness.json' must be an array of strings.`
+          );
+        }
+        if (
+          entry.projectRegistryDirs !== undefined &&
+          !isStringArray(entry.projectRegistryDirs)
+        ) {
+          issues.push(
+            `'worktreeAgents[${idx}].projectRegistryDirs' in '.agents/harness.json' must be an array of strings.`
+          );
+        }
+        if (entry.projectRegistryDir !== undefined && typeof entry.projectRegistryDir !== "string") {
+          issues.push(
+            `'worktreeAgents[${idx}].projectRegistryDir' in '.agents/harness.json' must be a string.`
+          );
+        }
+      });
+    }
+  }
+
+  if (parsed.architecture !== undefined) {
+    if (!isPlainObject(parsed.architecture)) {
+      issues.push("Field 'architecture' in '.agents/harness.json' must be an object.");
+    } else {
+      const allowedArchKeys = new Set(["layers", "coreCleanliness"]);
+      for (const aKey of Object.keys(parsed.architecture)) {
+        if (!allowedArchKeys.has(aKey)) {
+          issues.push(
+            `Unknown key 'architecture.${aKey}' in '.agents/harness.json'. Allowed keys: layers, coreCleanliness.`
+          );
+        }
+      }
+      if (parsed.architecture.layers !== undefined) {
+        if (!Array.isArray(parsed.architecture.layers)) {
+          issues.push("Field 'architecture.layers' in '.agents/harness.json' must be an array.");
+        } else {
+          parsed.architecture.layers.forEach((layer, idx) => {
+            if (!isPlainObject(layer)) {
+              issues.push(
+                `'architecture.layers[${idx}]' in '.agents/harness.json' must be an object.`
+              );
+              return;
+            }
+            if (typeof layer.name !== "string" || !layer.name.trim()) {
+              issues.push(
+                `'architecture.layers[${idx}].name' in '.agents/harness.json' must be a non-empty string.`
+              );
+            }
+            if (typeof layer.path !== "string" || !layer.path.trim()) {
+              issues.push(
+                `'architecture.layers[${idx}].path' in '.agents/harness.json' must be a non-empty string.`
+              );
+            }
+            if (layer.allowImportsFrom !== undefined && !isStringArray(layer.allowImportsFrom)) {
+              issues.push(
+                `'architecture.layers[${idx}].allowImportsFrom' in '.agents/harness.json' must be an array of strings.`
+              );
+            }
+          });
+        }
+      }
+      if (parsed.architecture.coreCleanliness !== undefined) {
+        if (!Array.isArray(parsed.architecture.coreCleanliness)) {
+          issues.push(
+            "Field 'architecture.coreCleanliness' in '.agents/harness.json' must be an array."
+          );
+        } else {
+          parsed.architecture.coreCleanliness.forEach((ruleEntry, idx) => {
+            if (!isPlainObject(ruleEntry)) {
+              issues.push(
+                `'architecture.coreCleanliness[${idx}]' in '.agents/harness.json' must be an object.`
+              );
+              return;
+            }
+            if (!isStringArray(ruleEntry.paths)) {
+              issues.push(
+                `'architecture.coreCleanliness[${idx}].paths' in '.agents/harness.json' must be an array of strings.`
+              );
+            }
+            if (!isStringArray(ruleEntry.forbiddenPatterns)) {
+              issues.push(
+                `'architecture.coreCleanliness[${idx}].forbiddenPatterns' in '.agents/harness.json' must be an array of strings.`
+              );
+            } else {
+              for (const rawPat of ruleEntry.forbiddenPatterns) {
+                try {
+                  new RegExp(rawPat);
+                } catch (err) {
+                  issues.push(
+                    `Invalid RegExp '${rawPat}' in 'architecture.coreCleanliness[${idx}].forbiddenPatterns': ${err.message}`
+                  );
+                }
+              }
+            }
+          });
+        }
+      }
+    }
+  }
+
+  return { config: parsed, issues };
+}
+
+export function loadHarnessConfig(targetRoot = process.cwd()) {
+  const { config } = loadAndValidateHarnessConfig(targetRoot);
+  return config;
+}
+
+function stripMarkdownCodeFences(content) {
+  const lines = content.split(/\r?\n/);
+  const out = [];
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  for (const line of lines) {
+    if (!inFence) {
+      const openMatch = line.match(/^\s*(`{3,}|~{3,})/);
+      if (openMatch) {
+        inFence = true;
+        fenceChar = openMatch[1][0];
+        fenceLen = openMatch[1].length;
+        continue;
+      }
+      out.push(line);
+      continue;
+    }
+    const closeMatch = line.match(/^\s*(`{3,}|~{3,})\s*$/);
+    if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+      inFence = false;
+      fenceChar = "";
+      fenceLen = 0;
+    }
+  }
+  return out.join("\n");
+}
+
+function extractMermaidBlocks(content) {
+  const lines = content.split(/\r?\n/);
+  const blocks = [];
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let isMermaid = false;
+  let startLine = 1;
+  let blockLines = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!inFence) {
+      const openMatch = line.match(/^\s*(`{3,}|~{3,})\s*([^\s`~]*)/);
+      if (openMatch) {
+        inFence = true;
+        fenceChar = openMatch[1][0];
+        fenceLen = openMatch[1].length;
+        isMermaid = /^mermaid$/i.test(openMatch[2]);
+        startLine = i + 1;
+        blockLines = [];
+      }
+      continue;
+    }
+
+    const closeMatch = line.match(/^\s*(`{3,}|~{3,})\s*$/);
+    if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+      if (isMermaid) {
+        blocks.push({ startLine, lines: blockLines });
+      }
+      inFence = false;
+      fenceChar = "";
+      fenceLen = 0;
+      isMermaid = false;
+      blockLines = [];
+      continue;
+    }
+
+    if (isMermaid) {
+      blockLines.push(line);
+    }
+  }
+
+  return blocks;
+}
+
+function detectMermaidDiagramKeyword(blockLines) {
+  let idx = 0;
+  while (idx < blockLines.length && !blockLines[idx].trim()) {
+    idx++;
+  }
+  if (idx < blockLines.length && blockLines[idx].trim() === "---") {
+    idx++;
+    while (idx < blockLines.length && blockLines[idx].trim() !== "---") {
+      idx++;
+    }
+    if (idx < blockLines.length && blockLines[idx].trim() === "---") {
+      idx++;
+    }
+  }
+  let inDirective = false;
+  for (; idx < blockLines.length; idx++) {
+    const trimmed = blockLines[idx].trim();
+    if (!trimmed) continue;
+    if (inDirective) {
+      if (trimmed.includes("}%%")) {
+        inDirective = false;
+      }
+      continue;
+    }
+    if (trimmed.startsWith("%%{")) {
+      if (!trimmed.includes("}%%")) {
+        inDirective = true;
+      }
+      continue;
+    }
+    if (trimmed.startsWith("%%")) continue;
+    const kwMatch = trimmed.match(/^([A-Za-z][A-Za-z0-9_-]*)/);
+    return kwMatch ? kwMatch[1] : "";
+  }
+  return "";
+}
+
+function hasNonEmptyAdrSunsetSection(content) {
+  const lines = content.split(/\r?\n/);
+  const sunsetHeadingRe =
+    /^\s{0,3}(#{2,6})\s+(?:(?:\d+\.\s*)?(?:失效说明(?:\s|$|\(|（|:|：)|Superseded\s+Note(?:\s|$|\(|:)))/i;
+
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let matchedLevel = 0;
+  const bodyLines = [];
+
+  for (const line of lines) {
+    if (!inFence) {
+      const openMatch = line.match(/^\s*(`{3,}|~{3,})/);
+      if (openMatch) {
+        inFence = true;
+        fenceChar = openMatch[1][0];
+        fenceLen = openMatch[1].length;
+        if (matchedLevel > 0) bodyLines.push(line);
+        continue;
+      }
+    } else {
+      const closeMatch = line.match(/^\s*(`{3,}|~{3,})\s*$/);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        inFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      if (matchedLevel > 0) bodyLines.push(line);
+      continue;
+    }
+
+    if (matchedLevel === 0) {
+      const hm = line.match(sunsetHeadingRe);
+      if (hm) {
+        matchedLevel = hm[1].length;
+      }
+      continue;
+    }
+
+    const nextHeading = line.match(/^\s{0,3}(#{1,6})\s+/);
+    if (nextHeading && nextHeading[1].length <= matchedLevel) {
+      break;
+    }
+    bodyLines.push(line);
+  }
+
+  if (matchedLevel === 0) return false;
+  const cleanedBody = bodyLines.join("\n").replace(/<!--[\s\S]*?-->/g, "").trim();
+  return cleanedBody.length > 0;
+}
+
+function splitMarkdownTableRow(line) {
+  const trimmed = line.trim();
+  const rawCells = [];
+  let current = "";
+  let inCode = false;
+  let hasUnescapedPipe = false;
+  let endedWithUnescapedPipe = false;
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === "\\" && !inCode && i + 1 < trimmed.length && trimmed[i + 1] === "|") {
+      current += "|";
+      endedWithUnescapedPipe = false;
+      i++;
+      continue;
+    }
+    if (ch === "`") {
+      inCode = !inCode;
+      current += ch;
+      endedWithUnescapedPipe = false;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      hasUnescapedPipe = true;
+      rawCells.push(current);
+      current = "";
+      endedWithUnescapedPipe = i === trimmed.length - 1;
+      continue;
+    }
+    current += ch;
+    endedWithUnescapedPipe = false;
+  }
+  rawCells.push(current);
+
+  if (trimmed.startsWith("|") && rawCells.length > 0 && rawCells[0].trim() === "") {
+    rawCells.shift();
+  }
+  if (endedWithUnescapedPipe && rawCells.length > 0 && rawCells[rawCells.length - 1].trim() === "") {
+    rawCells.pop();
+  }
+
+  return {
+    hasUnescapedPipe,
+    cells: rawCells.map((c) => c.trim()),
+  };
+}
+
+function extractReferencePathsFromCell(cell) {
+  const candidates = new Set();
+  const addNormalized = (raw) => {
+    if (!raw) return;
+    let val = String(raw).trim();
+    if (val.startsWith("<") && val.endsWith(">")) {
+      val = val.slice(1, -1).trim();
+    }
+    val = val.split(/[?#]/)[0].trim();
+    try {
+      val = decodeURIComponent(val);
+    } catch {
+      // Keep raw if malformed URI escape
+    }
+    val = val
+      .split(path.sep)
+      .join("/")
+      .replace(/^\.\//, "")
+      .replace(/^docs\/reference\//, "");
+    if (val) candidates.add(val);
+  };
+
+  const linkRe = /!?\[[^\]]*\]\(([^)]+)\)/g;
+  let lm;
+  while ((lm = linkRe.exec(cell)) !== null) {
+    const inner = lm[1].trim();
+    const target =
+      inner.startsWith("<") && inner.includes(">")
+        ? inner.slice(1, inner.indexOf(">"))
+        : inner.split(/\s+/)[0];
+    addNormalized(target);
+  }
+
+  const codeRe = /`([^`]+)`/g;
+  let cm;
+  while ((cm = codeRe.exec(cell)) !== null) {
+    addNormalized(cm[1]);
+  }
+
+  const plain = cell.replace(/^[*_`]+|[*_`]+$/g, "").trim();
+  if (plain && !plain.includes("[") && !plain.includes("`")) {
+    addNormalized(plain);
+  }
+
+  return candidates;
+}
+
+function parseReferenceIndexTable(content) {
+  const lines = content.split(/\r?\n/);
+  const registeredPaths = new Set();
+  const tableIssues = [];
+  let foundValidThreeColTable = false;
+
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  const isSeparatorRow = (parsed) =>
+    parsed.hasUnescapedPipe &&
+    parsed.cells.length > 0 &&
+    parsed.cells.every((c) => /^:?-+:?$/.test(c));
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!inFence) {
+      const openMatch = line.match(/^\s*(`{3,}|~{3,})/);
+      if (openMatch) {
+        inFence = true;
+        fenceChar = openMatch[1][0];
+        fenceLen = openMatch[1].length;
+        continue;
+      }
+    } else {
+      const closeMatch = line.match(/^\s*(`{3,}|~{3,})\s*$/);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        inFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    if (i + 1 >= lines.length) continue;
+    const headerRow = splitMarkdownTableRow(line);
+    if (!headerRow.hasUnescapedPipe) continue;
+    const sepRow = splitMarkdownTableRow(lines[i + 1]);
+    if (!isSeparatorRow(sepRow)) continue;
+
+    const isThreeCol = headerRow.cells.length === 3 && sepRow.cells.length === 3;
+    if (!isThreeCol) {
+      tableIssues.push({
+        line: i + 1,
+        message: `'docs/reference/INDEX.md' table must have exactly 3 columns (found ${headerRow.cells.length} header column(s) and ${sepRow.cells.length} separator column(s)).`,
+      });
+    } else {
+      foundValidThreeColTable = true;
+    }
+
+    let j = i + 2;
+    for (; j < lines.length; j++) {
+      const rowLine = lines[j];
+      if (!rowLine.trim()) break;
+      const parsedRow = splitMarkdownTableRow(rowLine);
+      if (!parsedRow.hasUnescapedPipe) break;
+      if (parsedRow.cells.length !== 3) {
+        tableIssues.push({
+          line: j + 1,
+          message: `Table row in 'docs/reference/INDEX.md' must have exactly 3 cells (found ${parsedRow.cells.length}).`,
+        });
+        continue;
+      }
+      if (isThreeCol) {
+        for (const p of extractReferencePathsFromCell(parsedRow.cells[0])) {
+          registeredPaths.add(p);
+        }
+      }
+    }
+    i = j - 1;
+  }
+
+  if (!foundValidThreeColTable && tableIssues.length === 0) {
+    tableIssues.push({
+      line: 1,
+      message: "'docs/reference/INDEX.md' must contain a 3-column Markdown table (header + separator row).",
+    });
+  }
+
+  return { registeredPaths, tableIssues };
 }
 
 export function matchGlob(relPath, pattern) {
@@ -1122,7 +1696,10 @@ export function checkWorkspace(targetRoot = process.cwd()) {
     });
   };
 
-  const harnessConfig = loadHarnessConfig(targetRoot);
+  const { config: harnessConfig, issues: configIssues } = loadAndValidateHarnessConfig(targetRoot);
+  for (const configIssue of configIssues) {
+    addDiag("CFG001", ".agents/harness.json", 1, configIssue);
+  }
   const gitignorePatterns = loadGitignorePatterns(targetRoot);
   const gitWorkspaceFiles = queryGitWorkspaceFiles(targetRoot);
   const gitWorkspaceSet = Array.isArray(gitWorkspaceFiles) ? new Set(gitWorkspaceFiles) : null;
@@ -1157,6 +1734,39 @@ export function checkWorkspace(targetRoot = process.cwd()) {
     const abs = path.join(targetRoot, f);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
       addDiag("HAR001", f, 1, `Missing required entry file '${f}'.`);
+    }
+  }
+
+  // 1a. SYNC001: Ensure template masters in templates/ match root synced specification files
+  for (const { templateRel, targetRel } of [
+    { templateRel: "templates/AGENTS.md", targetRel: "AGENTS.md" },
+    { templateRel: "templates/docs/README.md", targetRel: "docs/README.md" },
+  ]) {
+    const templateAbs = path.join(targetRoot, templateRel);
+    if (!fs.existsSync(templateAbs) || !fs.statSync(templateAbs).isFile()) {
+      continue;
+    }
+    const targetAbs = path.join(targetRoot, targetRel);
+    if (!fs.existsSync(targetAbs) || !fs.statSync(targetAbs).isFile()) {
+      addDiag(
+        "SYNC001",
+        targetRel,
+        1,
+        `Synced specification '${targetRel}' is missing while template master '${templateRel}' exists.`,
+        "Run `node ./bin/harness.js sync` to synchronize root specification files from `templates/`."
+      );
+      continue;
+    }
+    const templateBuf = fs.readFileSync(templateAbs);
+    const targetBuf = fs.readFileSync(targetAbs);
+    if (!templateBuf.equals(targetBuf)) {
+      addDiag(
+        "SYNC001",
+        targetRel,
+        1,
+        `Specification '${targetRel}' has drifted from template master '${templateRel}'.`,
+        "Run `node ./bin/harness.js sync` to synchronize root specification files from `templates/`."
+      );
     }
   }
 
@@ -1305,12 +1915,24 @@ export function checkWorkspace(targetRoot = process.cwd()) {
     }
   }
 
-  // 3. ARC001: docs/architecture/overview.md and docs/architecture/data-flow.md must each contain at least 1 mermaid diagram
-  for (const archRel of ["docs/architecture/overview.md", "docs/architecture/data-flow.md"]) {
+  // 3. ARC001: docs/architecture/overview.md and docs/architecture/data-flow.md must each contain a supported mermaid diagram
+  const archDiagramRules = [
+    {
+      relPath: "docs/architecture/overview.md",
+      allowedKeywords: new Set(["flowchart", "graph"]),
+      allowedLabel: "flowchart or graph",
+    },
+    {
+      relPath: "docs/architecture/data-flow.md",
+      allowedKeywords: new Set(["sequenceDiagram", "flowchart", "graph"]),
+      allowedLabel: "sequenceDiagram, flowchart, or graph",
+    },
+  ];
+  for (const { relPath: archRel, allowedKeywords, allowedLabel } of archDiagramRules) {
     const archPath = path.join(targetRoot, archRel);
     if (fs.existsSync(archPath) && fs.statSync(archPath).isFile()) {
       const archContent = fs.readFileSync(archPath, "utf8");
-      const mermaidBlocks = archContent.match(/^\s*`{3,}\s*mermaid\b/gim) || [];
+      const mermaidBlocks = extractMermaidBlocks(archContent);
       if (mermaidBlocks.length < 1) {
         addDiag(
           "ARC001",
@@ -1318,6 +1940,18 @@ export function checkWorkspace(targetRoot = process.cwd()) {
           1,
           `Expected at least 1 Mermaid diagram in '${archRel}' (found ${mermaidBlocks.length}).`
         );
+      } else {
+        const keywords = mermaidBlocks.map((b) => detectMermaidDiagramKeyword(b.lines));
+        const hasSupportedType = keywords.some((kw) => allowedKeywords.has(kw));
+        if (!hasSupportedType) {
+          const foundDesc = keywords.filter(Boolean).join(", ") || "empty";
+          addDiag(
+            "ARC001",
+            archRel,
+            mermaidBlocks[0].startLine,
+            `Mermaid diagram in '${archRel}' must use ${allowedLabel} (found: ${foundDesc}).`
+          );
+        }
       }
     }
   }
@@ -1325,6 +1959,7 @@ export function checkWorkspace(targetRoot = process.cwd()) {
   // 4. ADR001 & ADR002: docs/adr/ and docs/adr/superseded/
   const adrDir = path.join(targetRoot, "docs/adr");
   if (fs.existsSync(adrDir) && fs.statSync(adrDir).isDirectory()) {
+    const seenAdrIds = new Map();
     const checkAdrFolder = (folderAbs, isSupersededFolder) => {
       if (!fs.existsSync(folderAbs)) return;
       const entries = fs.readdirSync(folderAbs, { withFileTypes: true });
@@ -1333,7 +1968,7 @@ export function checkWorkspace(targetRoot = process.cwd()) {
         if (!isSupersededFolder && entry.isDirectory() && entry.name === "superseded") {
           continue;
         }
-        const relPath = path.relative(targetRoot, path.join(folderAbs, entry.name));
+        const relPath = path.relative(targetRoot, path.join(folderAbs, entry.name)).split(path.sep).join("/");
         if (entry.isDirectory()) {
           addDiag(
             "ADR001",
@@ -1352,10 +1987,18 @@ export function checkWorkspace(targetRoot = process.cwd()) {
           );
           continue;
         }
+        const prefix = entry.name.slice(0, 4);
+        if (!seenAdrIds.has(prefix)) {
+          seenAdrIds.set(prefix, []);
+        }
+        seenAdrIds.get(prefix).push(relPath);
+
         const content = fs.readFileSync(path.join(folderAbs, entry.name), "utf8");
+        const contentNoFences = stripMarkdownCodeFences(content);
         const hasSupersededStatus =
-          /(?:状态|Status)[^\r\n:：]*[:：]\s*.*Superseded/i.test(content) ||
-          /^Superseded by\b/im.test(content);
+          /(?:状态|Status)[^\r\n:：]*[:：]\s*.*Superseded/i.test(contentNoFences) ||
+          /^Superseded by\b/im.test(contentNoFences);
+        const hasSupersededByRef = /\bSuperseded\s+by\s+\S+/i.test(contentNoFences);
 
         if (!isSupersededFolder && hasSupersededStatus) {
           addDiag(
@@ -1365,22 +2008,47 @@ export function checkWorkspace(targetRoot = process.cwd()) {
             `ADR '${entry.name}' is marked Superseded but still sits in active 'docs/adr/'.`,
             `Move '${relPath}' to 'docs/adr/superseded/${entry.name}' or run \`harness adr supersede\`.`
           );
-        } else if (isSupersededFolder && !hasSupersededStatus) {
-          addDiag(
-            "ADR002",
-            relPath,
-            1,
-            `Archived ADR '${entry.name}' in 'docs/adr/superseded/' must declare 'Superseded' status in its metadata.`
-          );
+        } else if (isSupersededFolder) {
+          if (!hasSupersededStatus || !hasSupersededByRef) {
+            addDiag(
+              "ADR002",
+              relPath,
+              1,
+              `Archived ADR '${entry.name}' in 'docs/adr/superseded/' must declare a 'Superseded by <ADR>' status reference.`
+            );
+          }
+          if (!hasNonEmptyAdrSunsetSection(content)) {
+            addDiag(
+              "ADR002",
+              relPath,
+              1,
+              `Archived ADR '${entry.name}' in 'docs/adr/superseded/' must include a non-empty '## 失效说明' or '## Superseded Note' section.`
+            );
+          }
         }
       }
     };
 
     checkAdrFolder(adrDir, false);
     checkAdrFolder(path.join(adrDir, "superseded"), true);
+
+    for (const [prefix, files] of seenAdrIds.entries()) {
+      if (files.length > 1) {
+        const sorted = [...files].sort();
+        for (const dupFile of sorted.slice(1)) {
+          addDiag(
+            "ADR001",
+            dupFile,
+            1,
+            `Duplicate ADR 4-digit prefix '${prefix}' in '${dupFile}' (conflicts with '${sorted[0]}').`,
+            "Assign a unique sequential 4-digit prefix 'NNNN-<slug>.md' across 'docs/adr/' and 'docs/adr/superseded/'."
+          );
+        }
+      }
+    }
   }
 
-  // 6. REF001: docs/reference/ files must be registered in docs/reference/INDEX.md
+  // 6. REF001: docs/reference/ files must be registered in column 1 of a strict 3-column table in docs/reference/INDEX.md
   const refDir = path.join(targetRoot, "docs/reference");
   const refIndex = path.join(refDir, "INDEX.md");
   if (
@@ -1389,6 +2057,10 @@ export function checkWorkspace(targetRoot = process.cwd()) {
     fs.existsSync(refIndex)
   ) {
     const indexContent = fs.readFileSync(refIndex, "utf8");
+    const { registeredPaths, tableIssues } = parseReferenceIndexTable(indexContent);
+    for (const issue of tableIssues) {
+      addDiag("REF001", "docs/reference/INDEX.md", issue.line, issue.message);
+    }
     const walkRef = (dir) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         if (entry.name === ".gitkeep" || entry.name === ".DS_Store") continue;
@@ -1403,18 +2075,56 @@ export function checkWorkspace(targetRoot = process.cwd()) {
         } else {
           const relToRef = path.relative(refDir, abs).split(path.sep).join("/");
           if (relToRef === "INDEX.md") continue;
-          if (!indexContent.includes(relToRef) && !indexContent.includes(entry.name)) {
+          if (!registeredPaths.has(relToRef)) {
             addDiag(
               "REF001",
               `docs/reference/${relToRef}`,
               1,
-              `Reference file '${relToRef}' is not registered in 'docs/reference/INDEX.md'.`
+              `Reference file '${relToRef}' is not registered in column 1 of the 3-column table in 'docs/reference/INDEX.md'.`
             );
           }
         }
       }
     };
     walkRef(refDir);
+  }
+
+  // 6b. REF002: Detect in-place edits to already-committed docs/reference/ files (except INDEX.md)
+  if (
+    process.env.HARNESS_ALLOW_PROTECTED !== "1" &&
+    fs.existsSync(path.join(targetRoot, ".git"))
+  ) {
+    const modifiedRefFiles = new Set();
+    const diffArgsList = [
+      ["-c", "core.quotePath=false", "diff", "--name-only", "--diff-filter=M", "HEAD", "-z", "--", "docs/reference"],
+      ["-c", "core.quotePath=false", "diff", "--name-only", "--diff-filter=M", "--cached", "HEAD", "-z", "--", "docs/reference"],
+    ];
+    for (const args of diffArgsList) {
+      const res = spawnSync("git", args, {
+        cwd: targetRoot,
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      if (res.status === 0 && res.stdout) {
+        for (const f of res.stdout.split("\0")) {
+          if (!f) continue;
+          const norm = f.split(path.sep).join("/");
+          const base = path.basename(norm);
+          if (norm === "docs/reference/INDEX.md" || base === ".gitkeep" || base === ".DS_Store") {
+            continue;
+          }
+          modifiedRefFiles.add(norm);
+        }
+      }
+    }
+    for (const relFile of modifiedRefFiles) {
+      addDiag(
+        "REF002",
+        relFile,
+        1,
+        `Frozen reference file '${relFile}' was modified in place after commit; add a new supplement file instead.`
+      );
+    }
   }
 
   // 7. LNK001, LNK002, VOX001, SUP001: Markdown link & text linting
@@ -1613,6 +2323,10 @@ export function checkWorkspace(targetRoot = process.cwd()) {
         label: "unittest.mock",
       },
       {
+        regex: /\bfrom\s+unittest\s+import\b[^\r\n]*\bmock\b/,
+        label: "from unittest import mock",
+      },
+      {
         regex: /\b(?:MagicMock|AsyncMock|NonCallableMock|PropertyMock)\b/,
         label: "MagicMock/AsyncMock",
       },
@@ -1639,6 +2353,10 @@ export function checkWorkspace(targetRoot = process.cwd()) {
       {
         regex: /\bsinon\.(?:stub|mock|spy)\s*\(/,
         label: "sinon.stub/mock/spy",
+      },
+      {
+        regex: /\b(?:t\.)?mock\.(?:(?:fn|method|module|getter|setter|timers)\s*\(|timers\s*\.)/,
+        label: "node:test mock",
       },
     ];
 
@@ -1711,40 +2429,89 @@ export function checkWorkspace(targetRoot = process.cwd()) {
         }
 
         if (isPyTestFile) {
-          for (let i = 0; i < lines.length; i++) {
+          const pyMaskedLines = maskCodeStringsAndComments(content, true).split(/\r?\n/);
+          const scopeStack = [];
+          const getIndent = (line) => {
+            let n = 0;
+            for (const ch of line) {
+              if (ch === " ") n += 1;
+              else if (ch === "\t") n += 4;
+              else break;
+            }
+            return n;
+          };
+
+          for (let i = 0; i < pyMaskedLines.length; i++) {
             const lineNum = i + 1;
-            const rawLine = lines[i];
-            if (/^\s*#/.test(rawLine)) continue;
+            const maskedLine = pyMaskedLines[i];
+            const trimmed = maskedLine.trim();
+            if (!trimmed || /^["')\]}]/.test(trimmed)) continue;
+
+            const indent = getIndent(maskedLine);
+            while (scopeStack.length > 0 && scopeStack[scopeStack.length - 1].indent >= indent) {
+              scopeStack.pop();
+            }
+
+            const classMatch = maskedLine.match(/^[ \t]*class\s+([A-Za-z_][A-Za-z0-9_]*)\b/);
+            if (classMatch) {
+              scopeStack.push({ kind: "class", name: classMatch[1], indent });
+              continue;
+            }
+
+            const defMatch = maskedLine.match(
+              /^[ \t]*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/
+            );
+            if (!defMatch) continue;
+
+            const fnName = defMatch[1];
+            let enclosingClass = null;
+            for (let s = scopeStack.length - 1; s >= 0; s--) {
+              if (scopeStack[s].kind === "class") {
+                enclosingClass = scopeStack[s];
+                break;
+              }
+            }
+            scopeStack.push({ kind: "def", name: fnName, indent });
+
+            if (!fnName.startsWith("test_")) continue;
 
             // Top-level test function (not inside class Test<Subject>:)
-            const topDefMatch = rawLine.match(
-              /^(?:async\s+)?def\s+(test_[A-Za-z0-9_]*)\s*\(/
-            );
-            if (topDefMatch) {
+            if (indent === 0) {
               addDiag(
                 "TST001",
                 relFile,
                 lineNum,
-                `Top-level test function '${topDefMatch[1]}' must be grouped inside a 'class Test<Subject>:' hierarchy.`
+                `Top-level test function '${fnName}' must be grouped inside a 'class Test<Subject>:' hierarchy.`
               );
               continue;
             }
 
+            // Indented test method must reside inside a conforming class Test<Subject>:
+            if (!enclosingClass) {
+              addDiag(
+                "TST001",
+                relFile,
+                lineNum,
+                `Test method '${fnName}' must be grouped inside a 'class Test<Subject>:' hierarchy.`
+              );
+            } else if (!/^Test[A-Z0-9][A-Za-z0-9_]*$/.test(enclosingClass.name)) {
+              addDiag(
+                "TST001",
+                relFile,
+                lineNum,
+                `Test method '${fnName}' is inside class '${enclosingClass.name}', which must follow 'class Test<Subject>:' naming.`
+              );
+            }
+
             // Indented test method inside class: require at least two parts after test_ (<scenario>_<expected>)
-            const methodDefMatch = rawLine.match(
-              /^\s+(?:async\s+)?def\s+(test_[A-Za-z0-9_]*)\s*\(/
-            );
-            if (methodDefMatch) {
-              const fnName = methodDefMatch[1];
-              const suffix = fnName.slice("test_".length);
-              if (!suffix.includes("_") || /^_+$/.test(suffix)) {
-                addDiag(
-                  "TST001",
-                  relFile,
-                  lineNum,
-                  `Test method '${fnName}' must follow 'def test_<scenario>_<expected>()' naming covering both scenario and expected outcome.`
-                );
-              }
+            const suffix = fnName.slice("test_".length);
+            if (!suffix.includes("_") || /^_+$/.test(suffix)) {
+              addDiag(
+                "TST001",
+                relFile,
+                lineNum,
+                `Test method '${fnName}' must follow 'def test_<scenario>_<expected>()' naming covering both scenario and expected outcome.`
+              );
             }
           }
         } else if (isJsTsTestFile) {
@@ -1853,19 +2620,71 @@ export function checkWorkspace(targetRoot = process.cwd()) {
 
       // TST002: Forbidden mocking or business attribute monkeypatching
       if (!suppressedTestRules.has("TST002")) {
-        const fullyMaskedLines = maskCodeStringsAndComments(content, isPy).split(/\r?\n/);
+        const fullyMasked = maskCodeStringsAndComments(content, isPy);
+        const fullyMaskedLines = fullyMasked.split(/\r?\n/);
+        const reportedLines = new Set();
+
+        const reportTst002 = (lineNum, label) => {
+          if (reportedLines.has(lineNum)) return;
+          reportedLines.add(lineNum);
+          addDiag(
+            "TST002",
+            relFile,
+            lineNum,
+            `Forbidden mock/monkeypatch usage (${label}) detected in '${relFile}'; use real black-box fixtures or local test servers instead.`
+          );
+        };
+
+        if (isPy) {
+          const pyMultilineMockImportRe = /\bfrom\s+unittest\s+import\s*\(([\s\S]*?)\)/g;
+          let pm;
+          while ((pm = pyMultilineMockImportRe.exec(fullyMasked)) !== null) {
+            if (/\bmock\b/.test(pm[1])) {
+              const lineNum = fullyMasked.slice(0, pm.index).split("\n").length;
+              reportTst002(lineNum, "from unittest import mock");
+            }
+          }
+        } else {
+          const esmClause =
+            "(?:[A-Za-z_$][A-Za-z0-9_$]*(?:\\s*,\\s*(?:\\*\\s+as\\s+[A-Za-z_$][A-Za-z0-9_$]*|\\{[^{};()]*\\}))?|\\*(?:\\s+as\\s+[A-Za-z_$][A-Za-z0-9_$]*)?|\\{[^{};()]*\\})";
+          const esmFromRegex = new RegExp(
+            `(?<![.\\w$])import\\s+(?:type\\s+)?(${esmClause})\\s+from\\s*(['"])([ \\t]*)\\2`,
+            "g"
+          );
+          let em;
+          while ((em = esmFromRegex.exec(fullyMasked)) !== null) {
+            const specLen = em[3].length;
+            const specStart = em.index + em[0].length - 1 - specLen;
+            const spec = content.slice(specStart, specStart + specLen).trim();
+            if (spec === "node:test" && /\{[^{}]*\bmock\b[^{}]*\}/.test(em[1])) {
+              const lineNum = fullyMasked.slice(0, em.index).split("\n").length;
+              reportTst002(lineNum, "node:test mock import");
+            }
+          }
+
+          const cjsDestructureRegex =
+            /(?:const|let|var)\s*\{([^{}]*\bmock\b[^{}]*)\}\s*=\s*(?:await\s+)?(?:require|import)\s*\(\s*(['"])([ \t]*)\2\s*\)/g;
+          let cm;
+          while ((cm = cjsDestructureRegex.exec(fullyMasked)) !== null) {
+            const specLen = cm[3].length;
+            const quoteIdx = fullyMasked.lastIndexOf(cm[2], cm.index + cm[0].length - 1);
+            if (quoteIdx - specLen >= 0) {
+              const spec = content.slice(quoteIdx - specLen, quoteIdx).trim();
+              if (spec === "node:test") {
+                const lineNum = fullyMasked.slice(0, cm.index).split("\n").length;
+                reportTst002(lineNum, "node:test mock import");
+              }
+            }
+          }
+        }
+
         for (let i = 0; i < fullyMaskedLines.length; i++) {
           const lineNum = i + 1;
           const rawLine = fullyMaskedLines[i];
           if (!rawLine.trim()) continue;
           for (const pat of FORBIDDEN_MOCK_PATTERNS) {
             if (pat.regex.test(rawLine)) {
-              addDiag(
-                "TST002",
-                relFile,
-                lineNum,
-                `Forbidden mock/monkeypatch usage (${pat.label}) detected in '${relFile}'; use real black-box fixtures or local test servers instead.`
-              );
+              reportTst002(lineNum, pat.label);
               break;
             }
           }
@@ -1946,6 +2765,7 @@ export function checkWorkspace(targetRoot = process.cwd()) {
         if (f) changedSet.add(f.split(path.sep).join("/"));
       }
     }
+    const stagedSet = new Set();
     const diffCached = spawnSync(
       "git",
       ["-c", "core.quotePath=false", "diff", "--name-only", "--cached", "-z"],
@@ -1953,7 +2773,11 @@ export function checkWorkspace(targetRoot = process.cwd()) {
     );
     if (diffCached.status === 0 && diffCached.stdout) {
       for (const f of diffCached.stdout.split("\0")) {
-        if (f) changedSet.add(f.split(path.sep).join("/"));
+        if (f) {
+          const norm = f.split(path.sep).join("/");
+          changedSet.add(norm);
+          stagedSet.add(norm);
+        }
       }
     }
     const untracked = spawnSync(
@@ -1970,6 +2794,39 @@ export function checkWorkspace(targetRoot = process.cwd()) {
     for (const changedFile of changedSet) {
       const matchedPattern = protectedPaths.find((pat) => matchGlob(changedFile, pat));
       if (!matchedPattern) continue;
+
+      if (CANONICAL_SYNCED_FILES.has(changedFile)) {
+        try {
+          const canonicalPath = path.join(TEMPLATES_DIR, changedFile);
+          const diskPath = path.join(targetRoot, changedFile);
+          if (
+            fs.existsSync(canonicalPath) &&
+            fs.statSync(canonicalPath).isFile() &&
+            fs.existsSync(diskPath) &&
+            fs.statSync(diskPath).isFile()
+          ) {
+            const canonicalBuf = fs.readFileSync(canonicalPath);
+            const diskMatches = fs.readFileSync(diskPath).equals(canonicalBuf);
+            let stagedMatches = true;
+            if (stagedSet.has(changedFile)) {
+              const stagedRes = spawnSync("git", ["show", `:${changedFile}`], {
+                cwd: targetRoot,
+                timeout: 5000,
+                maxBuffer: 20 * 1024 * 1024,
+              });
+              stagedMatches =
+                stagedRes.status === 0 &&
+                Buffer.isBuffer(stagedRes.stdout) &&
+                stagedRes.stdout.equals(canonicalBuf);
+            }
+            if (diskMatches && stagedMatches) {
+              continue;
+            }
+          }
+        } catch {
+          // Fall through to TST003 violation
+        }
+      }
 
       if (changedFile === ".agents/hooks.json") {
         try {
@@ -2166,7 +3023,8 @@ export function checkWorkspace(targetRoot = process.cwd()) {
         );
         const dottedFull = relPath.replace(/\//g, ".");
         const dottedWithoutSrc = relPath.replace(/^src\//, "").replace(/\//g, ".");
-        return { name, relPath, allowImportsFrom, dottedFull, dottedWithoutSrc };
+        const strippedExt = relPath.replace(/\.(?:[jt]sx?|[mc]?js|py)$/i, "");
+        return { name, relPath, strippedExt, allowImportsFrom, dottedFull, dottedWithoutSrc };
       })
       .filter((l) => l.name && l.relPath);
 
@@ -2230,7 +3088,8 @@ export function checkWorkspace(targetRoot = process.cwd()) {
                 resolvedRel === other.relPath ||
                 resolvedRel.startsWith(`${other.relPath}/`) ||
                 strippedExt === other.relPath ||
-                strippedExt.startsWith(`${other.relPath}/`)
+                strippedExt.startsWith(`${other.relPath}/`) ||
+                (other.strippedExt !== other.relPath && strippedExt === other.strippedExt)
               ) {
                 hitsOther = true;
               }

@@ -1,5 +1,110 @@
 {
   "rootAllowlist": [
-    "templates"
-  ]
+    "templates",
+    ".github"
+  ],
+  "protectedPaths": [
+    "AGENTS.md",
+    "docs/README.md",
+    "templates/AGENTS.md",
+    "templates/docs/README.md"
+  ],
+  "architecture": {
+    "layers": [
+      {
+        "name": "cli",
+        "path": "bin/harness.js",
+        "allowImportsFrom": [
+          "init",
+          "doctor",
+          "run",
+          "scaffold",
+          "hook",
+          "clean",
+          "watch"
+        ]
+      },
+      {
+        "name": "init",
+        "path": "src/init.js",
+        "allowImportsFrom": [
+          "hook",
+          "clean"
+        ]
+      },
+      {
+        "name": "hook",
+        "path": "src/hook.js",
+        "allowImportsFrom": [
+          "hook-checks",
+          "hook-script",
+          "hook-tools",
+          "watch",
+          "doctor",
+          "clean"
+        ]
+      },
+      {
+        "name": "run",
+        "path": "src/run.js",
+        "allowImportsFrom": [
+          "clean",
+          "hook-tools",
+          "watch"
+        ]
+      },
+      {
+        "name": "watch",
+        "path": "src/watch.js",
+        "allowImportsFrom": [
+          "hook-tools"
+        ]
+      },
+      {
+        "name": "hook-checks",
+        "path": "src/hook-checks.js",
+        "allowImportsFrom": [
+          "hook-tools"
+        ]
+      },
+      {
+        "name": "hook-tools",
+        "path": "src/hook-tools.js",
+        "allowImportsFrom": [
+          "clean"
+        ]
+      },
+      {
+        "name": "clean",
+        "path": "src/clean.js",
+        "allowImportsFrom": []
+      },
+      {
+        "name": "doctor",
+        "path": "src/doctor.js",
+        "allowImportsFrom": []
+      },
+      {
+        "name": "scaffold",
+        "path": "src/scaffold.js",
+        "allowImportsFrom": []
+      },
+      {
+        "name": "hook-script",
+        "path": "src/hook-script.js",
+        "allowImportsFrom": []
+      }
+    ],
+    "coreCleanliness": [
+      {
+        "paths": [
+          "bin/harness.js"
+        ],
+        "forbiddenPatterns": [
+          "\\bnode:fs(?:/promises)?\\b",
+          "(?:\\bfrom\\s+|\\b(?:import|require)\\s*\\(\\s*)['\"]fs(?:/promises)?['\"]"
+        ]
+      }
+    ]
+  }
 }

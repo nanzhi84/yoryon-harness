@@ -449,8 +449,8 @@ export async function runHook(
 
   if (hasTypeIssues) {
     const typeLines = [
-      `[pyright-strict-guard] 检测到 ${typecheck.errorCount} 个错误、${typecheck.warningCount} 个警告（typeCheckingMode = "strict"）。`,
-      "请在停止前修复以下所有类型检查问题，并运行 `uv run pyright` 确认错误与警告全部清零：",
+      `[harness-hook] 检测到 ${typecheck.errorCount} 个静态检查错误、${typecheck.warningCount} 个警告。`,
+      "请在提交或停止前修复以下所有类型、Lint 或格式问题，并重新运行 `harness hook run` 确认清零：",
       "",
       ...typecheck.issues,
     ];
@@ -470,9 +470,19 @@ export async function runHook(
 }
 
 const POLLING_LOOP_PATTERNS = [
+  // Unconditional infinite loops
   /\bwhile\s+(?:true|1|:)\b/i,
+  /\buntil\s+(?:false|0)\b/i,
   /\bwhile\s+True\s*:/,
   /\bfor\s*\(\(\s*;\s*;\s*\)\)/,
+  // Shell conditional or counted loops containing sleep (while / until / for ... do ... sleep)
+  /\b(?:while|until|for)\b(?:(?!\bdone\b)[\s\S])*?(?:;|\r?\n)\s*do\b(?:(?!\bdone\b)[\s\S])*?\bsleep\b/i,
+  /\b(?:while|until)\s+(?:!\s*)?sleep\b(?:(?!\bdone\b)[\s\S])*?(?:;|\r?\n)\s*do\b/i,
+  // Script polling loops (e.g. Python while/for ... time.sleep / asyncio.sleep / sleep)
+  /\bwhile\b[^:\n]+:[\s\S]*?\b(?:time\.|asyncio\.)?sleep\s*\(/,
+  /\bfor\b[^:\n]+\bin\b[^:\n]+:[\s\S]*?\b(?:time\.|asyncio\.)?sleep\s*\(/,
+  // Standalone top-level sleep <N> polling commands (outside harness watch / compound startup delays)
+  /^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:(?:env|command)\s+)*(?:\/(?:usr\/)?bin\/)?sleep\s+(?:\d+(?:\.\d+)?[smhd]?|infinity|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]+\})(?=$|[\s;&|])/,
 ];
 
 function hasValidWatchdogWrapper(cmdLine) {
@@ -538,7 +548,7 @@ export function runPreToolHook() {
         JSON.stringify({
           decision: "deny",
           reason:
-            "[harness-watchdog] 严禁在命令中编写 while true / for ((;;)) 等死循环轮询逻辑。" +
+            "[harness-watchdog] 严禁在命令中编写 while / until / for + sleep 或独立 sleep 等死循环/轮询等待逻辑（如 while true、for ((;;))、sleep 轮询）。" +
             "长耗时命令请设置 WaitMsBeforeAsync=500 转为后台任务等待系统自动唤醒，或使用内置 schedule 工具。",
         })
       );
