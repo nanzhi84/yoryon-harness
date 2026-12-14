@@ -8,6 +8,7 @@ const ALLOWED_HARNESS_CONFIG_KEYS = new Set([
   "protectedMatrices",
   "worktreeSharedPaths",
   "architecture",
+  "testBoundaries",
   "worktreeAgents",
   "worktreeContainers",
   "projectRegistryDirs",
@@ -119,6 +120,13 @@ export const RULES = {
     summary:
       "Scans `tests/` for `subprocess.run`, `spawnSync`, `execSync`, and `execFileSync` invocations without an explicit `timeout` parameter.",
     fix: "Pass an explicit `timeout` option (e.g., `timeout=10` in Python or `timeout: 10000` in JS/TS) to prevent hanging test runs.",
+  },
+  TST005: {
+    code: "TST005",
+    title: "Test imports non-public internal module or private symbol",
+    summary:
+      "Opt-in black-box test boundary guard enabled by `testBoundaries` in `.agents/harness.json`. Blocks test imports targeting configured `sourceRoots` (default `[\"src\"]`) outside declared `publicEntries` (use `publicEntries: []` for pure CLI black-box mode) and, unless `forbidPrivateSymbols` is `false`, blocks single-underscore private modules or symbols while allowing Python dunder exports such as `__version__`.",
+    fix: "Test through declared `publicEntries` or the public CLI entrypoint, remove imports of internal modules or `_private` symbols, or add the file to `testBoundaries.exemptFiles` / use a reasoned `harness-ignore TST005: <reason>` comment when justified.",
   },
   MTX001: {
     code: "MTX001",
@@ -508,6 +516,55 @@ function loadAndValidateHarnessConfig(targetRoot = process.cwd()) {
             }
           });
         }
+      }
+    }
+  }
+
+  if (parsed.testBoundaries !== undefined) {
+    if (!isPlainObject(parsed.testBoundaries)) {
+      issues.push("Field 'testBoundaries' in '.agents/harness.json' must be an object.");
+    } else {
+      const allowedBoundaryKeys = new Set([
+        "sourceRoots",
+        "publicEntries",
+        "forbidPrivateSymbols",
+        "exemptFiles",
+      ]);
+      for (const tbKey of Object.keys(parsed.testBoundaries)) {
+        if (!allowedBoundaryKeys.has(tbKey)) {
+          issues.push(
+            `Unknown key 'testBoundaries.${tbKey}' in '.agents/harness.json'. Allowed keys: sourceRoots, publicEntries, forbidPrivateSymbols, exemptFiles.`
+          );
+        }
+      }
+      if (!isStringArray(parsed.testBoundaries.publicEntries)) {
+        issues.push(
+          "Field 'testBoundaries.publicEntries' in '.agents/harness.json' is required and must be an array of strings."
+        );
+      }
+      if (
+        parsed.testBoundaries.sourceRoots !== undefined &&
+        !isStringArray(parsed.testBoundaries.sourceRoots)
+      ) {
+        issues.push(
+          "Field 'testBoundaries.sourceRoots' in '.agents/harness.json' must be an array of strings."
+        );
+      }
+      if (
+        parsed.testBoundaries.exemptFiles !== undefined &&
+        !isStringArray(parsed.testBoundaries.exemptFiles)
+      ) {
+        issues.push(
+          "Field 'testBoundaries.exemptFiles' in '.agents/harness.json' must be an array of strings."
+        );
+      }
+      if (
+        parsed.testBoundaries.forbidPrivateSymbols !== undefined &&
+        typeof parsed.testBoundaries.forbidPrivateSymbols !== "boolean"
+      ) {
+        issues.push(
+          "Field 'testBoundaries.forbidPrivateSymbols' in '.agents/harness.json' must be a boolean."
+        );
       }
     }
   }
@@ -2024,7 +2081,8 @@ export function checkWorkspace(targetRoot = process.cwd()) {
     }
   }
 
-  // 8. TST001, TST002, TST004, and SUP001 in tests/
+  // 8. TST001, TST002, TST004, TST005, and SUP001 in tests/
+  const testBoundaryConfig = buildTestBoundaryConfig(targetRoot, harnessConfig.testBoundaries);
   const testsDir = path.join(targetRoot, "tests");
   if (fs.existsSync(testsDir) && fs.statSync(testsDir).isDirectory()) {
     const ignoredTestSubdirs = new Set([
@@ -2477,6 +2535,23 @@ export function checkWorkspace(targetRoot = process.cwd()) {
             );
           }
         }
+      }
+
+      // TST005: Opt-in black-box test import boundary guard
+      if (
+        testBoundaryConfig &&
+        !suppressedTestRules.has("TST005") &&
+        !isTestBoundaryExempt(relFile, testBoundaryConfig.exemptFiles)
+      ) {
+        checkTestBoundariesInFile(
+          targetRoot,
+          testAbs,
+          relFile,
+          content,
+          isPy,
+          testBoundaryConfig,
+          addDiag
+        );
       }
     }
   }
@@ -3102,9 +3177,36 @@ function maskCodeComments(content, isPy = false) {
  */
 function maskCodeStringsAndComments(content, isPy = false) {
   const out = [];
+  const tplStack = [];
   let i = 0;
   const len = content.length;
   while (i < len) {
+    const top = !isPy && tplStack.length > 0 ? tplStack[tplStack.length - 1] : null;
+    if (top && !top.inExpr) {
+      const ch = content[i];
+      if (ch === "\\" && i + 1 < len) {
+        out.push(" ", content[i + 1] === "\n" || content[i + 1] === "\r" ? content[i + 1] : " ");
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        tplStack.pop();
+        out.push("`");
+        i++;
+        continue;
+      }
+      if (ch === "$" && content[i + 1] === "{") {
+        top.inExpr = true;
+        top.braceDepth = 0;
+        out.push(" ", " ");
+        i += 2;
+        continue;
+      }
+      out.push(ch === "\n" || ch === "\r" ? ch : " ");
+      i++;
+      continue;
+    }
+
     const ch = content[i];
     if (isPy && (ch === '"' || ch === "'")) {
       const triple = content.slice(i, i + 3);
@@ -3113,7 +3215,7 @@ function maskCodeStringsAndComments(content, isPy = false) {
         i += 3;
         while (i < len && content.slice(i, i + 3) !== triple) {
           if (content[i] === "\\" && i + 1 < len) {
-            out.push(" ", content[i + 1] === "\n" ? "\n" : " ");
+            out.push(" ", content[i + 1] === "\n" || content[i + 1] === "\r" ? content[i + 1] : " ");
             i += 2;
           } else {
             out.push(content[i] === "\n" || content[i] === "\r" ? content[i] : " ");
@@ -3127,19 +3229,25 @@ function maskCodeStringsAndComments(content, isPy = false) {
         continue;
       }
     }
-    if (ch === '"' || ch === "'" || (!isPy && ch === "`")) {
+    if (!isPy && ch === "`") {
+      tplStack.push({ inExpr: false, braceDepth: 0 });
+      out.push("`");
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
       const quote = ch;
       out.push(quote);
       i++;
       while (i < len && content[i] !== quote) {
         if (content[i] === "\\" && i + 1 < len) {
-          out.push(" ", content[i + 1] === "\n" ? "\n" : " ");
+          out.push(" ", content[i + 1] === "\n" || content[i + 1] === "\r" ? content[i + 1] : " ");
           i += 2;
         } else {
-          if (quote !== "`" && (content[i] === "\n" || content[i] === "\r")) {
+          if (content[i] === "\n" || content[i] === "\r") {
             break;
           }
-          out.push(content[i] === "\n" || content[i] === "\r" ? content[i] : " ");
+          out.push(" ");
           i++;
         }
       }
@@ -3148,6 +3256,26 @@ function maskCodeStringsAndComments(content, isPy = false) {
         i++;
       }
       continue;
+    }
+    if (top && top.inExpr) {
+      if (ch === "{") {
+        top.braceDepth++;
+        out.push("{");
+        i++;
+        continue;
+      }
+      if (ch === "}") {
+        if (top.braceDepth === 0) {
+          top.inExpr = false;
+          out.push(" ");
+          i++;
+          continue;
+        }
+        top.braceDepth--;
+        out.push("}");
+        i++;
+        continue;
+      }
     }
     if (isPy && ch === "#") {
       while (i < len && content[i] !== "\n" && content[i] !== "\r") {
@@ -3195,6 +3323,716 @@ function maskCodeStringsAndComments(content, isPy = false) {
     i++;
   }
   return out.join("");
+}
+
+const JS_TS_EXTENSIONS = [".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx"];
+const CODE_FILE_EXT_RE = /\.(?:[jt]sx?|[mc]?js|py)$/i;
+const JS_TS_EXT_RE = /\.(?:[jt]sx?|[mc]?js)$/i;
+const PYTHON_DUNDER_RE = /^__[A-Za-z0-9_]+__$/;
+
+function normalizeRepoRelPath(raw) {
+  return String(raw || "")
+    .trim()
+    .split(path.sep)
+    .join("/")
+    .replace(/^\.\//, "")
+    .replace(/^\/+|\/+$/g, "");
+}
+
+function matchExactOrGlob(candidate, pattern) {
+  const normCandidate = normalizeRepoRelPath(candidate);
+  const normPat = normalizeRepoRelPath(pattern);
+  if (!normCandidate || !normPat) return false;
+  if (!/[*?[\]]/.test(normPat)) {
+    return normCandidate === normPat;
+  }
+  return matchGlob(normCandidate, normPat);
+}
+
+function isPrivateIdentifier(name) {
+  if (!name || typeof name !== "string") return false;
+  return name.startsWith("_") && !PYTHON_DUNDER_RE.test(name);
+}
+
+function isTestBoundaryExempt(relFile, exemptFiles) {
+  if (!Array.isArray(exemptFiles) || exemptFiles.length === 0) return false;
+  const normFile = normalizeRepoRelPath(relFile);
+  return exemptFiles.some((pat) => {
+    const normPat = normalizeRepoRelPath(pat);
+    if (!normPat) return false;
+    return matchGlob(normFile, normPat);
+  });
+}
+
+function buildTestBoundaryConfig(targetRoot, rawConfig) {
+  if (!isPlainObject(rawConfig) || !isStringArray(rawConfig.publicEntries)) {
+    return null;
+  }
+  const rawRoots =
+    rawConfig.sourceRoots === undefined
+      ? ["src"]
+      : isStringArray(rawConfig.sourceRoots)
+        ? rawConfig.sourceRoots
+        : ["src"];
+  const sourceRoots = rawRoots.map((r) => normalizeRepoRelPath(r)).filter(Boolean);
+  const publicEntries = rawConfig.publicEntries.map((e) => String(e).trim()).filter(Boolean);
+  const forbidPrivateSymbols =
+    typeof rawConfig.forbidPrivateSymbols === "boolean"
+      ? rawConfig.forbidPrivateSymbols
+      : true;
+  const exemptFiles = isStringArray(rawConfig.exemptFiles)
+    ? rawConfig.exemptFiles.map((e) => normalizeRepoRelPath(e)).filter(Boolean)
+    : [];
+
+  const pyRootMappings = [];
+  const seenPyPrefixes = new Set();
+  const addPyMapping = (dottedPrefix, repoBasePath, sourceRoot) => {
+    if (!dottedPrefix || seenPyPrefixes.has(dottedPrefix)) return;
+    seenPyPrefixes.add(dottedPrefix);
+    pyRootMappings.push({ dottedPrefix, repoBasePath, sourceRoot });
+  };
+
+  for (const sr of sourceRoots) {
+    addPyMapping(sr.replace(/\//g, "."), sr, sr);
+    if (sr.startsWith("src/") && sr.length > 4) {
+      addPyMapping(sr.slice(4).replace(/\//g, "."), sr, sr);
+    }
+    if (sr.includes("/")) {
+      addPyMapping(path.posix.basename(sr), sr, sr);
+    }
+    const absSr = path.join(targetRoot, sr);
+    if (
+      !sr.includes("/") &&
+      fs.existsSync(absSr) &&
+      fs.statSync(absSr).isDirectory() &&
+      !fs.existsSync(path.join(absSr, "__init__.py"))
+    ) {
+      for (const entry of fs.readdirSync(absSr, { withFileTypes: true })) {
+        if (entry.name.startsWith(".") || IGNORED_WALK_DIRS.has(entry.name)) continue;
+        if (entry.isDirectory()) {
+          const childDir = path.join(absSr, entry.name);
+          const hasPy =
+            fs.existsSync(path.join(childDir, "__init__.py")) ||
+            fs.readdirSync(childDir).some((n) => n.endsWith(".py"));
+          if (hasPy) {
+            addPyMapping(entry.name, `${sr}/${entry.name}`, sr);
+          }
+        } else if (entry.isFile() && entry.name.endsWith(".py") && entry.name !== "__init__.py") {
+          const modName = entry.name.slice(0, -3);
+          addPyMapping(modName, `${sr}/${modName}`, sr);
+        }
+      }
+    }
+  }
+  pyRootMappings.sort((a, b) => b.dottedPrefix.length - a.dottedPrefix.length);
+
+  return {
+    sourceRoots,
+    publicEntries,
+    forbidPrivateSymbols,
+    exemptFiles,
+    pyRootMappings,
+  };
+}
+
+function parseJsNamedImportSymbols(content, fullyMasked, innerStart, innerEnd) {
+  const symbols = [];
+  let pos = innerStart;
+  while (pos < innerEnd) {
+    while (pos < innerEnd && /[\s,]/.test(fullyMasked[pos])) pos++;
+    if (pos >= innerEnd) break;
+
+    let segEnd = pos;
+    while (segEnd < innerEnd && fullyMasked[segEnd] !== ",") segEnd++;
+
+    let cur = pos;
+    const rest = fullyMasked.slice(cur, segEnd);
+    const typeMod = rest.match(/^type\s+(?!as\b)/);
+    if (typeMod) {
+      cur += typeMod[0].length;
+    }
+
+    const ch = fullyMasked[cur];
+    if (ch === "'" || ch === '"') {
+      const closeIdx = fullyMasked.indexOf(ch, cur + 1);
+      if (closeIdx !== -1 && closeIdx < segEnd) {
+        const sym = content.slice(cur + 1, closeIdx);
+        if (sym) symbols.push(sym);
+      }
+    } else {
+      const idMatch = fullyMasked.slice(cur, segEnd).match(/^([A-Za-z_$][A-Za-z0-9_$]*)/);
+      if (idMatch) {
+        symbols.push(idMatch[1]);
+      }
+    }
+
+    pos = segEnd + 1;
+  }
+  return symbols;
+}
+
+function parseJsDestructuredKeys(content, fullyMasked, innerStart, innerEnd) {
+  const keys = [];
+  let pos = innerStart;
+  while (pos < innerEnd) {
+    while (pos < innerEnd && /[\s,]/.test(fullyMasked[pos])) pos++;
+    if (pos >= innerEnd) break;
+
+    let segEnd = pos;
+    let bDepth = 0;
+    let sDepth = 0;
+    let pDepth = 0;
+    while (segEnd < innerEnd) {
+      const c = fullyMasked[segEnd];
+      if (c === "{") bDepth++;
+      else if (c === "}") bDepth--;
+      else if (c === "[") sDepth++;
+      else if (c === "]") sDepth--;
+      else if (c === "(") pDepth++;
+      else if (c === ")") pDepth--;
+      else if (c === "," && bDepth === 0 && sDepth === 0 && pDepth === 0) break;
+      segEnd++;
+    }
+
+    const slice = fullyMasked.slice(pos, segEnd);
+    if (!slice.startsWith("...") && !slice.startsWith("[")) {
+      const ch = fullyMasked[pos];
+      if (ch === "'" || ch === '"') {
+        const closeIdx = fullyMasked.indexOf(ch, pos + 1);
+        if (closeIdx !== -1 && closeIdx < segEnd) {
+          const key = content.slice(pos + 1, closeIdx);
+          if (key) keys.push(key);
+        }
+      } else {
+        const idMatch = slice.match(/^([A-Za-z_$][A-Za-z0-9_$]*)/);
+        if (idMatch) {
+          keys.push(idMatch[1]);
+        }
+      }
+    }
+
+    pos = segEnd + 1;
+  }
+  return keys;
+}
+
+function extractTestBoundaryImports(content, isPy = false) {
+  const fullyMasked = maskCodeStringsAndComments(content, isPy);
+  const imports = [];
+
+  if (isPy) {
+    const fromRegex =
+      /(?:^|[\r\n;])[ \t]*from[ \t]+([A-Za-z0-9_.]+)[ \t]+import[ \t]+(?:\(([\s\S]*?)\)|((?:[^\r\n;\\]|\\[\r\n]+)+))/g;
+    let fm;
+    while ((fm = fromRegex.exec(fullyMasked)) !== null) {
+      const modSpec = fm[1];
+      const namesRaw = (fm[2] ?? fm[3] ?? "").replace(/\\/g, " ");
+      const kwIdx = fm.index + fm[0].search(/\bfrom\b/);
+      const lineNum = fullyMasked.slice(0, kwIdx).split("\n").length;
+      const symbols = [];
+      let hasStar = false;
+
+      for (const rawPart of namesRaw.split(",")) {
+        const sym = rawPart.trim().split(/\s+/)[0];
+        if (!sym) continue;
+        if (sym === "*") {
+          hasStar = true;
+        } else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(sym)) {
+          symbols.push(sym);
+        }
+      }
+      imports.push({ type: "py", kind: "from", spec: modSpec, symbols, hasStar, lineNum });
+    }
+
+    const impRegex =
+      /(?:^|[\r\n;])[ \t]*import[ \t]+((?:[A-Za-z0-9_., \t]|\\[\r\n]+)+)/g;
+    let im;
+    while ((im = impRegex.exec(fullyMasked)) !== null) {
+      const kwIdx = im.index + im[0].search(/\bimport\b/);
+      const lineNum = fullyMasked.slice(0, kwIdx).split("\n").length;
+      for (const part of im[1].replace(/\\/g, " ").split(",")) {
+        const mod = part.trim().split(/\s+/)[0];
+        if (mod && /^[A-Za-z_][A-Za-z0-9_.]*$/.test(mod)) {
+          imports.push({ type: "py", kind: "import", spec: mod, symbols: [], hasStar: false, lineNum });
+        }
+      }
+    }
+    return imports;
+  }
+
+  // JS/TS 1a: Static `import ... from '...'` and `export ... from '...'`
+  const esmClause =
+    "(?:[A-Za-z_$][A-Za-z0-9_$]*(?:\\s*,\\s*(?:\\*\\s+as\\s+[A-Za-z_$][A-Za-z0-9_$]*|\\{[^{};()]*\\}))?|\\*(?:\\s+as\\s+[A-Za-z_$][A-Za-z0-9_$]*)?|\\{[^{};()]*\\})";
+  const esmFromRegex = new RegExp(
+    `(?<![.\\w$])(?:import|export)\\s+(?:type\\s+)?(${esmClause})\\s+from\\s*(['"])([ \\t]*)\\2`,
+    "g"
+  );
+  let em;
+  while ((em = esmFromRegex.exec(fullyMasked)) !== null) {
+    const beforeTrimmed = fullyMasked.slice(0, em.index).trimEnd();
+    if (beforeTrimmed.endsWith(".")) continue;
+    const specLen = em[3].length;
+    const specStart = em.index + em[0].length - 1 - specLen;
+    const spec = content.slice(specStart, specStart + specLen).trim();
+    if (!spec) continue;
+    const lineNum = fullyMasked.slice(0, em.index).split("\n").length;
+    const clause = em[1];
+    const openBraceOffset = clause.indexOf("{");
+    const closeBraceOffset = clause.lastIndexOf("}");
+    let symbols = [];
+    if (openBraceOffset !== -1 && closeBraceOffset > openBraceOffset) {
+      const clauseStart = em.index + em[0].indexOf(clause);
+      symbols = parseJsNamedImportSymbols(
+        content,
+        fullyMasked,
+        clauseStart + openBraceOffset + 1,
+        clauseStart + closeBraceOffset
+      );
+    }
+    imports.push({ type: "js", kind: "esm", spec, symbols, lineNum });
+  }
+
+  // JS/TS 1b: Side-effect `import '...'`
+  const esmSideEffectRegex = /(?<![.\w$])import\s*(['"])([ \t]*)\1/g;
+  let sm;
+  while ((sm = esmSideEffectRegex.exec(fullyMasked)) !== null) {
+    const beforeTrimmed = fullyMasked.slice(0, sm.index).trimEnd();
+    if (beforeTrimmed.endsWith(".")) continue;
+    const specLen = sm[2].length;
+    const specStart = sm.index + sm[0].length - 1 - specLen;
+    const spec = content.slice(specStart, specStart + specLen).trim();
+    if (!spec) continue;
+    const lineNum = fullyMasked.slice(0, sm.index).split("\n").length;
+    imports.push({ type: "js", kind: "side-effect", spec, symbols: [], lineNum });
+  }
+
+  // JS/TS 2: `require('...')` and dynamic `import('...')` (with destructuring & member access)
+  const reqRegex = /(?<![.\w$])(require|import)\s*\(\s*(['"`])([ \t]*)\2\s*(?:,|\))/g;
+  let rm;
+  while ((rm = reqRegex.exec(fullyMasked)) !== null) {
+    const beforeTrimmed = fullyMasked.slice(0, rm.index).trimEnd();
+    if (beforeTrimmed.endsWith(".") || /\bfunction$/.test(beforeTrimmed)) continue;
+    const quote = rm[2];
+    const specLen = rm[3].length;
+    const closeQuoteIdx = rm.index + rm[0].lastIndexOf(quote);
+    const specStart = closeQuoteIdx - specLen;
+    const spec = content.slice(specStart, closeQuoteIdx).trim();
+    if (!spec || (quote === "`" && spec.includes("${"))) continue;
+
+    const lineNum = fullyMasked.slice(0, rm.index).split("\n").length;
+    const symbols = [];
+
+    const eqMatch = beforeTrimmed.match(/\}\s*=\s*(?:await\s+)?$/);
+    if (eqMatch) {
+      const closeBraceIdx = beforeTrimmed.length - eqMatch[0].length;
+      let depth = 0;
+      let openBraceIdx = -1;
+      for (let k = closeBraceIdx; k >= 0; k--) {
+        if (beforeTrimmed[k] === "}") depth++;
+        else if (beforeTrimmed[k] === "{") {
+          depth--;
+          if (depth === 0) {
+            openBraceIdx = k;
+            break;
+          }
+        }
+      }
+      if (openBraceIdx !== -1) {
+        symbols.push(
+          ...parseJsDestructuredKeys(content, fullyMasked, openBraceIdx + 1, closeBraceIdx)
+        );
+      }
+    }
+
+    if (rm[0].endsWith(")")) {
+      const after = fullyMasked.slice(rm.index + rm[0].length);
+      const propMatch = after.match(/^\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)/);
+      if (propMatch) {
+        symbols.push(propMatch[1]);
+      }
+    }
+
+    imports.push({ type: "js", kind: rm[1], spec, symbols, lineNum });
+  }
+
+  return imports;
+}
+
+function findMatchingSourceRoot(relPath, sourceRoots) {
+  const norm = normalizeRepoRelPath(relPath);
+  if (!norm || norm.startsWith("..")) return null;
+  let best = null;
+  for (const sr of sourceRoots) {
+    if (norm === sr || norm.startsWith(`${sr}/`)) {
+      if (!best || sr.length > best.length) best = sr;
+    }
+  }
+  return best;
+}
+
+function resolveJsImportTarget(targetRoot, fileAbs, spec, sourceRoots) {
+  const cleanSpec = String(spec || "").trim().split(/[?#]/)[0];
+  if (!cleanSpec || cleanSpec.startsWith("node:")) return null;
+
+  let relTarget = null;
+  if (cleanSpec.startsWith(".")) {
+    const absTarget = path.resolve(path.dirname(fileAbs), cleanSpec);
+    const rel = path.relative(targetRoot, absTarget).split(path.sep).join("/");
+    if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+    relTarget = normalizeRepoRelPath(rel);
+  } else if (cleanSpec.startsWith("@/")) {
+    const tail = cleanSpec.slice(2).replace(/^\/+/, "");
+    const aliasRoot = sourceRoots.includes("src") ? "src" : sourceRoots[0] || "src";
+    relTarget = normalizeRepoRelPath(`${aliasRoot}/${tail}`);
+  } else {
+    const normBare = normalizeRepoRelPath(cleanSpec);
+    if (findMatchingSourceRoot(normBare, sourceRoots)) {
+      relTarget = normBare;
+    }
+  }
+
+  if (!relTarget) return null;
+  const matchedSourceRoot = findMatchingSourceRoot(relTarget, sourceRoots);
+  if (!matchedSourceRoot) return null;
+  return { relTarget, matchedSourceRoot };
+}
+
+function getJsCandidatePaths(targetRoot, relTarget) {
+  const norm = normalizeRepoRelPath(relTarget);
+  const candidates = new Set([norm]);
+  if (JS_TS_EXT_RE.test(norm)) {
+    const exactAbs = path.join(targetRoot, norm);
+    if (!checkExactCasePath(targetRoot, exactAbs).exists && /\.[mc]?js$/i.test(norm)) {
+      const base = norm.replace(/\.[mc]?js$/i, "");
+      for (const tsExt of [".ts", ".tsx", ".mts", ".cts"]) {
+        const tsCand = `${base}${tsExt}`;
+        if (checkExactCasePath(targetRoot, path.join(targetRoot, tsCand)).exists) {
+          candidates.add(tsCand);
+        }
+      }
+    }
+    return [...candidates];
+  }
+
+  const diskMatches = [];
+  for (const ext of JS_TS_EXTENSIONS) {
+    const fileCand = `${norm}${ext}`;
+    if (checkExactCasePath(targetRoot, path.join(targetRoot, fileCand)).exists) {
+      diskMatches.push(fileCand);
+    }
+  }
+  for (const ext of JS_TS_EXTENSIONS) {
+    const idxCand = `${norm}/index${ext}`;
+    if (checkExactCasePath(targetRoot, path.join(targetRoot, idxCand)).exists) {
+      diskMatches.push(idxCand);
+    }
+  }
+  if (diskMatches.length > 0) {
+    for (const dm of diskMatches) candidates.add(dm);
+  } else {
+    for (const ext of JS_TS_EXTENSIONS) {
+      candidates.add(`${norm}${ext}`);
+      candidates.add(`${norm}/index${ext}`);
+    }
+  }
+  return [...candidates];
+}
+
+function matchesJsPublicEntries(targetRoot, relTarget, publicEntries) {
+  if (publicEntries.length === 0) return false;
+  const candidates = getJsCandidatePaths(targetRoot, relTarget);
+  const hasExtOnTarget = JS_TS_EXT_RE.test(relTarget);
+  const strippedTarget = hasExtOnTarget ? relTarget.replace(JS_TS_EXT_RE, "") : relTarget;
+
+  for (const rawEntry of publicEntries) {
+    const entry = normalizeRepoRelPath(rawEntry);
+    if (!entry) continue;
+    const entryHasGlob = /[*?[\]]/.test(entry);
+    for (const cand of candidates) {
+      if (matchExactOrGlob(cand, entry)) {
+        return true;
+      }
+    }
+    if (!entryHasGlob && !CODE_FILE_EXT_RE.test(entry)) {
+      if (strippedTarget === entry || strippedTarget === `${entry}/index`) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function resolvePythonImportTarget(targetRoot, fileAbs, modSpec, boundaryConfig) {
+  const { sourceRoots, pyRootMappings } = boundaryConfig;
+  if (!modSpec) return null;
+
+  if (modSpec.startsWith(".")) {
+    let dots = 0;
+    while (modSpec[dots] === ".") dots++;
+    const tail = modSpec.slice(dots).replace(/\./g, "/");
+    let baseDir = path.dirname(fileAbs);
+    for (let d = 1; d < dots; d++) {
+      baseDir = path.dirname(baseDir);
+    }
+    const absTarget = tail ? path.join(baseDir, tail) : baseDir;
+    const rel = path.relative(targetRoot, absTarget).split(path.sep).join("/");
+    if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+    const repoPath = normalizeRepoRelPath(rel);
+    const matchedSourceRoot = findMatchingSourceRoot(repoPath, sourceRoots);
+    if (!matchedSourceRoot) {
+      return { inSourceRoot: false, repoPath };
+    }
+    const subPath =
+      repoPath === matchedSourceRoot ? "" : repoPath.slice(matchedSourceRoot.length + 1);
+    const rootDotted = matchedSourceRoot.startsWith("src/")
+      ? matchedSourceRoot.slice(4).replace(/\//g, ".")
+      : matchedSourceRoot.replace(/\//g, ".");
+    const dottedName = subPath ? `${rootDotted}.${subPath.replace(/\//g, ".")}` : rootDotted;
+    return {
+      inSourceRoot: true,
+      repoPath,
+      dottedName,
+      matchedSourceRoot,
+    };
+  }
+
+  for (const mapping of pyRootMappings) {
+    if (modSpec === mapping.dottedPrefix || modSpec.startsWith(`${mapping.dottedPrefix}.`)) {
+      const subDotted =
+        modSpec === mapping.dottedPrefix ? "" : modSpec.slice(mapping.dottedPrefix.length + 1);
+      const subPath = subDotted ? subDotted.replace(/\./g, "/") : "";
+      const repoPath = subPath ? `${mapping.repoBasePath}/${subPath}` : mapping.repoBasePath;
+      return {
+        inSourceRoot: true,
+        repoPath,
+        dottedName: modSpec,
+        matchedSourceRoot: mapping.sourceRoot,
+      };
+    }
+  }
+
+  return null;
+}
+
+function matchesPythonPublicEntries(target, publicEntries) {
+  if (publicEntries.length === 0) return false;
+  const { repoPath, dottedName } = target;
+  const pathCandidates = [repoPath, `${repoPath}.py`, `${repoPath}/__init__.py`];
+  const dottedCandidates = new Set([dottedName, repoPath.replace(/\//g, ".")]);
+  if (repoPath.startsWith("src/") && repoPath.length > 4) {
+    dottedCandidates.add(repoPath.slice(4).replace(/\//g, "."));
+  }
+
+  for (const rawEntry of publicEntries) {
+    const entry = normalizeRepoRelPath(rawEntry);
+    if (!entry) continue;
+    const looksLikeFilePath = entry.includes("/") || CODE_FILE_EXT_RE.test(entry);
+    if (looksLikeFilePath) {
+      for (const cand of pathCandidates) {
+        if (matchExactOrGlob(cand, entry)) {
+          return true;
+        }
+      }
+    } else {
+      const entryHasGlob = /[*?[\]]/.test(entry);
+      for (const dottedCand of dottedCandidates) {
+        if (!entryHasGlob) {
+          if (dottedCand === entry) return true;
+        } else if (
+          matchExactOrGlob(dottedCand.replace(/\./g, "/"), entry.replace(/\./g, "/"))
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function pythonSubmoduleExists(targetRoot, parentRepoPath, sym) {
+  if (!sym || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(sym)) return false;
+  const base = parentRepoPath ? path.join(targetRoot, parentRepoPath) : targetRoot;
+  const pyFile = path.join(base, `${sym}.py`);
+  if (checkExactCasePath(targetRoot, pyFile).exists && fs.statSync(pyFile).isFile()) {
+    return true;
+  }
+  const pkgInit = path.join(base, sym, "__init__.py");
+  if (checkExactCasePath(targetRoot, pkgInit).exists && fs.statSync(pkgInit).isFile()) {
+    return true;
+  }
+  return false;
+}
+
+function checkTestBoundariesInFile(
+  targetRoot,
+  testAbs,
+  relFile,
+  content,
+  isPy,
+  boundaryConfig,
+  addDiag
+) {
+  const { sourceRoots, publicEntries, forbidPrivateSymbols } = boundaryConfig;
+  if (sourceRoots.length === 0) return;
+
+  const extracted = extractTestBoundaryImports(content, isPy);
+
+  const reportNonPublic = (lineNum, displaySpec, resolvedDisplay, matchedSourceRoot) => {
+    const msg =
+      publicEntries.length === 0
+        ? `Test file '${relFile}' imports internal module '${displaySpec}' (inside source root '${matchedSourceRoot}'), but 'testBoundaries.publicEntries' is empty (pure black-box mode).`
+        : `Test file '${relFile}' imports non-public module '${displaySpec}' (resolved to '${resolvedDisplay}'), which is outside 'testBoundaries.publicEntries'.`;
+    addDiag("TST005", relFile, lineNum, msg);
+  };
+
+  const reportPrivateModule = (lineNum, displaySpec, privateSeg) => {
+    addDiag(
+      "TST005",
+      relFile,
+      lineNum,
+      `Test file '${relFile}' imports private module '${displaySpec}' (segment '${privateSeg}' starts with '_'); private modules are forbidden by 'testBoundaries.forbidPrivateSymbols'.`
+    );
+  };
+
+  const reportPrivateSymbol = (lineNum, displaySpec, sym) => {
+    addDiag(
+      "TST005",
+      relFile,
+      lineNum,
+      `Test file '${relFile}' imports private symbol '${sym}' from '${displaySpec}'; private symbols are forbidden by 'testBoundaries.forbidPrivateSymbols'.`
+    );
+  };
+
+  for (const imp of extracted) {
+    if (imp.type === "js") {
+      const resolved = resolveJsImportTarget(targetRoot, testAbs, imp.spec, sourceRoots);
+      if (!resolved) continue;
+
+      const { relTarget, matchedSourceRoot } = resolved;
+      if (!matchesJsPublicEntries(targetRoot, relTarget, publicEntries)) {
+        reportNonPublic(imp.lineNum, imp.spec, relTarget, matchedSourceRoot);
+        continue;
+      }
+
+      if (forbidPrivateSymbols) {
+        const subRel =
+          relTarget === matchedSourceRoot
+            ? ""
+            : relTarget.slice(matchedSourceRoot.length + 1);
+        const privateSeg = subRel
+          .split("/")
+          .filter(Boolean)
+          .map((s) => s.replace(CODE_FILE_EXT_RE, ""))
+          .find((s) => isPrivateIdentifier(s));
+        if (privateSeg) {
+          reportPrivateModule(imp.lineNum, imp.spec, privateSeg);
+          continue;
+        }
+        for (const sym of imp.symbols) {
+          if (isPrivateIdentifier(sym)) {
+            reportPrivateSymbol(imp.lineNum, imp.spec, sym);
+          }
+        }
+      }
+      continue;
+    }
+
+    // Python import boundary check
+    const resolved = resolvePythonImportTarget(targetRoot, testAbs, imp.spec, boundaryConfig);
+    if (!resolved) continue;
+
+    // Handle relative `from ..src import mypkg` where base is an ancestor of a sourceRoot
+    if (!resolved.inSourceRoot) {
+      if (imp.kind === "from" && imp.symbols.length > 0) {
+        for (const sym of imp.symbols) {
+          const childRepoPath = resolved.repoPath ? `${resolved.repoPath}/${sym}` : sym;
+          const childSr = findMatchingSourceRoot(childRepoPath, sourceRoots);
+          if (!childSr) continue;
+          const subPath = childRepoPath === childSr ? "" : childRepoPath.slice(childSr.length + 1);
+          const rootDotted = childSr.startsWith("src/")
+            ? childSr.slice(4).replace(/\//g, ".")
+            : childSr.replace(/\//g, ".");
+          const childTarget = {
+            repoPath: childRepoPath,
+            dottedName: subPath ? `${rootDotted}.${subPath.replace(/\//g, ".")}` : rootDotted,
+            matchedSourceRoot: childSr,
+          };
+          const disp = imp.spec.endsWith(".") ? `${imp.spec}${sym}` : `${imp.spec}.${sym}`;
+          if (!matchesPythonPublicEntries(childTarget, publicEntries)) {
+            reportNonPublic(imp.lineNum, disp, childTarget.dottedName, childSr);
+          } else if (forbidPrivateSymbols) {
+            const privSeg = childTarget.dottedName
+              .split(".")
+              .filter(Boolean)
+              .find((s) => isPrivateIdentifier(s));
+            if (privSeg) {
+              reportPrivateModule(imp.lineNum, disp, privSeg);
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    const checkPyModuleTarget = (targetObj, displaySpec) => {
+      if (!matchesPythonPublicEntries(targetObj, publicEntries)) {
+        reportNonPublic(
+          imp.lineNum,
+          displaySpec,
+          targetObj.dottedName,
+          targetObj.matchedSourceRoot
+        );
+        return false;
+      }
+      if (forbidPrivateSymbols) {
+        const privateSeg = targetObj.dottedName
+          .split(".")
+          .filter(Boolean)
+          .find((s) => isPrivateIdentifier(s));
+        if (privateSeg) {
+          reportPrivateModule(imp.lineNum, displaySpec, privateSeg);
+          return false;
+        }
+      }
+      return true;
+    };
+
+    if (imp.kind === "import" || imp.symbols.length === 0) {
+      checkPyModuleTarget(resolved, imp.spec);
+      continue;
+    }
+
+    const submoduleSyms = [];
+    const regularSyms = [];
+    for (const sym of imp.symbols) {
+      if (pythonSubmoduleExists(targetRoot, resolved.repoPath, sym)) {
+        submoduleSyms.push(sym);
+      } else {
+        regularSyms.push(sym);
+      }
+    }
+
+    for (const subSym of submoduleSyms) {
+      const subTarget = {
+        repoPath: `${resolved.repoPath}/${subSym}`,
+        dottedName: `${resolved.dottedName}.${subSym}`,
+        matchedSourceRoot: resolved.matchedSourceRoot,
+      };
+      const disp = imp.spec.endsWith(".") ? `${imp.spec}${subSym}` : `${imp.spec}.${subSym}`;
+      checkPyModuleTarget(subTarget, disp);
+    }
+
+    if (regularSyms.length > 0 || imp.hasStar) {
+      const moduleOk = checkPyModuleTarget(resolved, imp.spec);
+      if (moduleOk && forbidPrivateSymbols) {
+        for (const sym of regularSyms) {
+          if (isPrivateIdentifier(sym)) {
+            reportPrivateSymbol(imp.lineNum, imp.spec, sym);
+          }
+        }
+      }
+    }
+  }
 }
 
 /**

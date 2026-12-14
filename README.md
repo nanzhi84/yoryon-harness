@@ -43,7 +43,7 @@ harness sync
 
 ### 2. 确定性静态与结构巡检（`harness doctor` / `harness rule`）
 
-内置 18 条零依赖静态规则，覆盖目录规范、配置校验、文档生命周期、本地死链、测试防作弊与声明式架构边界。支持 `--json` 输出结构化结果用于 CI 或 Agent 解析，也可随时通过 `harness rule` 查阅任意规则说明。
+内置 19 条零依赖静态规则，覆盖目录规范、配置校验、文档生命周期、本地死链、测试防作弊与声明式架构边界。支持 `--json` 输出结构化结果用于 CI 或 Agent 解析，也可随时通过 `harness rule` 查阅任意规则说明。
 
 ```bash
 # 运行全部静态巡检（别名：harness check）
@@ -76,6 +76,7 @@ harness rule AST001
 | `TST002` | 测试与防作弊 | 拦截测试中对业务逻辑的 Mock 与 Monkeypatch（如 `unittest.mock`、`MagicMock`、`jest.mock`、`vi.mock`、`sinon.stub`），保留纯环境变量覆写 |
 | `TST003` | 测试与防作弊 | 拦截对 `.agents/harness.json` 中 `protectedPaths` 受保护路径的未授权修改或删除（授权更新基线时设置 `HARNESS_ALLOW_PROTECTED=1` 放行） |
 | `TST004` | 测试与防作弊 | 检查 `tests/` 中的 `subprocess.run`、`spawnSync`、`execSync`、`execFileSync` 调用是否显式传入 `timeout` |
+| `TST005` | 测试与防作弊 | 可选黑盒测试边界护栏：配置 `.agents/harness.json` 中的 `testBoundaries` 后，拦截测试从 `sourceRoots` 导入 `publicEntries` 之外的内部模块（设为 `[]` 即纯 CLI 黑盒模式），默认同时禁止下划线开头的私有模块与符号（放行 Python `__version__` 等双下划线导出） |
 | `MTX001` | 测试与防作弊 | 对比 `HEAD` 校验 `protectedMatrices` 中 CSV/TSV 的 `immutableColumns`，阻止篡改或删行 |
 | `AST001` | 架构边界 | 按 `architecture.layers` 的 `allowImportsFrom` 声明检查模块间的单向导入边界 |
 | `AST002` | 架构边界 | 按 `architecture.coreCleanliness` 扫描核心模块，拦截命中 `forbiddenPatterns` 的硬编码耦合或禁用调用 |
@@ -162,7 +163,7 @@ harness adr supersede 0001 migrate-to-sqlite --reason "单机部署优先降低�
 │   ├── runbooks/             # 高频排障、发布与运维 SOP
 │   └── reference/            # 封存的外部协议摘录与静态资源（REF001/REF002）
 │       └── INDEX.md          # 标准三列登记索引
-├── tests/                    # 领域化真实测试（TST001–TST004）
+├── tests/                    # 领域化真实测试（TST001–TST005）
 ├── work/                     # (.gitignore) 临时运行沙盒，按 TTL 自动清理
 └── artifacts/                # (.gitignore) 验收日志与 receipt.json 回执
 ```
@@ -192,7 +193,7 @@ node ./bin/harness.js doctor
 ```bash
 harness init                                 # 初始化精简骨架、AGENTS.md 起步模板与钩子
 harness sync                                 # 升级目录与钩子，保留自定义 AGENTS.md
-harness doctor --json                        # 执行全部 18 条确定性静态检查
+harness doctor --json                        # 执行全部 19 条确定性静态检查
 harness watch --timeout 60s -- npm test      # 在进程组看门狗保护下执行测试
 harness run verify --timeout 2m -- npm test  # 在隔离沙盒中运行验收并输出 receipt.json
 harness hook run                             # 运行 doctor + 增量 Lint/格式化/类型检查
@@ -215,6 +216,12 @@ harness adr new use-postgres                 # 按顺序编号新建架构决策
     }
   ],
   "worktreeSharedPaths": [".env.local", ".venv"],
+  "testBoundaries": {
+    "sourceRoots": ["src"],
+    "publicEntries": ["src/index.js"],
+    "forbidPrivateSymbols": true,
+    "exemptFiles": ["tests/legacy.test.js"]
+  },
   "architecture": {
     "layers": [
       {
@@ -244,6 +251,7 @@ harness adr new use-postgres                 # 按顺序编号新建架构决策
 - `protectedPaths`：禁止未授权修改或删除的基线与只读校验路径（`TST003`）。
 - `protectedMatrices`：声明 CSV/TSV 中的不可变列（`MTX001`），触发篡改时 `harness hook run` 会自动从 `HEAD` 恢复对应单元格。
 - `worktreeSharedPaths`：在关联 Git worktree 中自动软链接主仓库的本地环境文件或虚拟环境目录（如 `.env.local`、`.venv`），避免重复安装依赖。
+- `testBoundaries`：可选黑盒测试导入边界配置（`TST005`），通过 `sourceRoots`、`publicEntries`（纯 CLI 黑盒模式设为 `[]`）、`forbidPrivateSymbols` 与 `exemptFiles` 约束测试仅通过公开入口验证。
 - `architecture.layers` / `architecture.coreCleanliness`：分别驱动 `AST001` 分层单向导入检查与 `AST002` 核心模块纯度正则扫描。
 - `worktreeAgents`、`worktreeContainers`、`projectRegistryDirs`、`worktreeCooldownMs`：按需扩展自定义 Agent 的 worktree 扫描目录、项目注册表位置及清理冷却时间。
 
@@ -251,7 +259,7 @@ harness adr new use-postgres                 # 按顺序编号新建架构决策
 
 - [AGENTS.md](AGENTS.md)：极简 Agent 验证入口
 - [bin/harness.js](bin/harness.js)：CLI 命令分发入口
-- [.agents/harness.json](.agents/harness.json)：本仓库自身启用的目录白名单、架构分层与核心纯度配置
+- [.agents/harness.json](.agents/harness.json)：本仓库自身启用的目录白名单、测试边界、架构分层与核心纯度配置
 - [.agents/hooks.json](.agents/hooks.json)：本仓库 Agent `PreToolUse` 与 `Stop` 钩子配置
 - [docs/reference/INDEX.md](docs/reference/INDEX.md)：外部参考与静态资产登记索引
 - [package.json](package.json)：包元数据、Node 版本约束与测试脚本

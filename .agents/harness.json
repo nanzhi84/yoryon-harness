@@ -103,5 +103,12 @@
         ]
       }
     ]
+  },
+  "testBoundaries": {
+    "sourceRoots": [
+      "src"
+    ],
+    "publicEntries": [],
+    "forbidPrivateSymbols": true
   }
 }
