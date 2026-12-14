@@ -4,7 +4,6 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
-import { isReadOnlyShellCommand } from "../src/hook-tools.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI_BIN = path.join(REPO_ROOT, "bin", "harness.js");
@@ -688,36 +687,118 @@ function badUncheckedParamCatch(p) {
 
 describe("TestHookPolicyGuard", () => {
   it("test_readonly_classifier_rejects_sandbox_run_and_mutating_clean_while_allowing_dry_run", () => {
-    const mustBeMutating = [
-      "harness run demo -- git status",
-      "harness run demo --timeout 30s -- git status",
-      "node ./bin/harness.js run demo -- git status",
-      "harness watch --timeout 30s -- harness run demo -- git status",
-      "harness clean",
-      "harness clean --all",
-      "harness clean --worktrees",
-    ];
+    const sandbox = makeWorkSandbox("ablation-fm4-readonly");
+    try {
+      const initRes = runCli(sandbox, ["init"]);
+      assert.equal(initRes.status, 0, initRes.stderr + initRes.stdout);
 
-    for (const cmd of mustBeMutating) {
-      assert.equal(
-        isReadOnlyShellCommand(cmd),
-        false,
-        `Expected '${cmd}' to be classified as mutating (false), not read-only`
+      // Seed a known TST001 violation so mutating turns trigger the Stop hook (exit 2)
+      // while read-only turns short-circuit before doctor runs (exit 0, decision: "stop").
+      const testsDir = path.join(sandbox, "tests");
+      fs.mkdirSync(testsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(testsDir, "test_phase99.py"),
+        "class TestDemo:\n    def test_input_returns_ok(self):\n        assert True\n",
+        "utf8"
       );
-    }
 
-    const mustBeReadOnly = [
-      "harness clean --dry-run",
-      "harness clean --worktrees --dry-run",
-      "harness watch --timeout 30s -- harness clean --dry-run",
-    ];
+      const transcriptPath = path.join(sandbox, "work", "transcript.jsonl");
+      fs.mkdirSync(path.dirname(transcriptPath), { recursive: true });
 
-    for (const cmd of mustBeReadOnly) {
-      assert.equal(
-        isReadOnlyShellCommand(cmd),
-        true,
-        `Expected '${cmd}' to be classified as read-only (true)`
-      );
+      const runAgentStopForCommand = (cmd) => {
+        const lines = [
+          {
+            step_index: 0,
+            source: "USER_EXPLICIT",
+            type: "USER_INPUT",
+            status: "DONE",
+            content: `Run ${cmd}`,
+          },
+          {
+            step_index: 1,
+            source: "MODEL",
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            tool_calls: [
+              {
+                name: "run_command",
+                args: { CommandLine: JSON.stringify(cmd) },
+              },
+            ],
+          },
+          {
+            step_index: 2,
+            source: "MODEL",
+            type: "GENERIC",
+            status: "DONE",
+            content: "Completed",
+          },
+        ];
+        fs.writeFileSync(
+          transcriptPath,
+          lines.map((line) => JSON.stringify(line)).join("\n") + "\n",
+          "utf8"
+        );
+        const res = runCli(sandbox, ["hook", "run", "--agent"], {
+          input: JSON.stringify({
+            terminationReason: "NO_TOOL_CALL",
+            transcriptPath,
+          }),
+        });
+        return {
+          status: res.status,
+          stdout: res.stdout.trim(),
+          stderr: res.stderr.trim(),
+          json: res.stdout.trim() ? JSON.parse(res.stdout.trim()) : null,
+        };
+      };
+
+      const mustBeMutating = [
+        "harness run demo -- git status",
+        "harness run demo --timeout 30s -- git status",
+        "node ./bin/harness.js run demo -- git status",
+        "harness watch --timeout 30s -- harness run demo -- git status",
+        "harness clean",
+        "harness clean --all",
+        "harness clean --worktrees",
+      ];
+
+      for (const cmd of mustBeMutating) {
+        const res = runAgentStopForCommand(cmd);
+        assert.equal(
+          res.status,
+          2,
+          `Expected '${cmd}' to be classified as mutating (Stop hook exit 2), got ${res.status}: ${res.stdout}`
+        );
+        assert.equal(
+          res.json?.decision,
+          "continue",
+          `Expected '${cmd}' to block Stop hook with decision=continue, got: ${JSON.stringify(res.json)}`
+        );
+        assert.match(res.json?.reason || "", /TST001/);
+      }
+
+      const mustBeReadOnly = [
+        "harness clean --dry-run",
+        "harness clean --worktrees --dry-run",
+        "harness watch --timeout 30s -- harness clean --dry-run",
+      ];
+
+      for (const cmd of mustBeReadOnly) {
+        const res = runAgentStopForCommand(cmd);
+        assert.equal(
+          res.status,
+          0,
+          `Expected '${cmd}' to be classified as read-only (Stop hook exit 0), got ${res.status}: ${res.stdout}`
+        );
+        assert.deepEqual(
+          res.json,
+          { decision: "stop" },
+          `Expected '${cmd}' to skip Stop hook with decision=stop, got: ${JSON.stringify(res.json)}`
+        );
+      }
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
     }
   });
 

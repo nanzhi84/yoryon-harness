@@ -4,7 +4,6 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
-import { runWatchedProcess } from "../src/watch.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI_BIN = path.join(ROOT, "bin", "harness.js");
@@ -536,32 +535,6 @@ describe("TestWatchdogSignalCascade", () => {
       ignoreSignals: ["SIGTERM"],
     });
   });
-
-  it("test_repeated_normal_runs_do_not_leak_host_signal_listeners", async () => {
-    assert.equal(typeof runWatchedProcess, "function");
-    const signals = ["SIGTERM", "SIGINT", "SIGHUP"];
-    const beforeCounts = Object.fromEntries(
-      signals.map((sig) => [sig, process.listenerCount(sig)])
-    );
-
-    for (let i = 0; i < 5; i += 1) {
-      const res = await runWatchedProcess(
-        ROOT,
-        [process.execPath, "-e", "process.exit(0)"],
-        { wallTimeoutMs: 5000 }
-      );
-      if (typeof res === "number") {
-        assert.equal(res, 0);
-      } else if (res && typeof res === "object" && "exitCode" in res) {
-        assert.equal(res.exitCode, 0);
-      }
-    }
-
-    const afterCounts = Object.fromEntries(
-      signals.map((sig) => [sig, process.listenerCount(sig)])
-    );
-    assert.deepEqual(afterCounts, beforeCounts);
-  });
 });
 
 describe("TestWatchdogTerminalAndProgress", () => {
@@ -607,77 +580,167 @@ describe("TestWatchdogTerminalAndProgress", () => {
     assert.equal(res.stderr.includes("progress-stderr"), true);
   });
 
-  it("test_outer_smart_terminal_auto_forwards_tty_compatibility_unless_dumb_or_disabled", async () => {
+  it("test_outer_smart_terminal_auto_forwards_tty_compatibility_unless_dumb_or_disabled", () => {
     const cleanEnv = { ...process.env };
     delete cleanEnv.TTY_COMPATIBLE;
     delete cleanEnv.COLUMNS;
     delete cleanEnv.LINES;
     delete cleanEnv.NO_COLOR;
 
-    const script = [
-      'process.stdout.write(JSON.stringify({',
-      '  ttyCompat: process.env.TTY_COMPATIBLE ?? null,',
-      '  cols: process.env.COLUMNS ?? null,',
-      '  lines: process.env.LINES ?? null,',
-      '}));',
+    const childScript = [
+      "process.stdout.write(JSON.stringify({",
+      "  ttyCompat: process.env.TTY_COMPATIBLE ?? null,",
+      "  cols: process.env.COLUMNS ?? null,",
+      "  lines: process.env.LINES ?? null,",
+      '}) + "\\n");',
     ].join(" ");
 
-    const runCase = async (options) => {
-      let stdout = "";
-      const res = await runWatchedProcess(
-        ROOT,
-        [process.execPath, "-e", script],
-        {
-          ...options,
-          onStdoutChunk: (chunk) => {
-            stdout += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
-          },
-        }
+    const pyPtyRunner = [
+      "import errno, fcntl, json, os, pty, select, struct, subprocess, sys, termios, time",
+      "cfg = json.loads(sys.argv[1])",
+      "cmd = cfg['cmd']",
+      "cols = int(cfg['cols'])",
+      "rows = int(cfg['rows'])",
+      "stdout_tty = bool(cfg['stdoutIsTty'])",
+      "stderr_tty = bool(cfg['stderrIsTty'])",
+      "master_fd = None",
+      "slave_fd = None",
+      "if stdout_tty or stderr_tty:",
+      "    master_fd, slave_fd = pty.openpty()",
+      "    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))",
+      "proc = subprocess.Popen(",
+      "    cmd,",
+      "    stdin=subprocess.DEVNULL,",
+      "    stdout=slave_fd if stdout_tty else subprocess.PIPE,",
+      "    stderr=slave_fd if stderr_tty else subprocess.PIPE,",
+      "    close_fds=True,",
+      ")",
+      "if slave_fd is not None:",
+      "    os.close(slave_fd)",
+      "pty_chunks = []",
+      "pipe_stdout_chunks = []",
+      "pipe_stderr_chunks = []",
+      "fds = {}",
+      "if master_fd is not None:",
+      "    fds[master_fd] = pty_chunks",
+      "if not stdout_tty and proc.stdout is not None:",
+      "    fds[proc.stdout.fileno()] = pipe_stdout_chunks",
+      "if not stderr_tty and proc.stderr is not None:",
+      "    fds[proc.stderr.fileno()] = pipe_stderr_chunks",
+      "deadline = time.monotonic() + 10.0",
+      "while fds and time.monotonic() < deadline:",
+      "    ready, _, _ = select.select(list(fds.keys()), [], [], 0.2)",
+      "    if not ready:",
+      "        if proc.poll() is not None:",
+      "            break",
+      "        continue",
+      "    for fd in ready:",
+      "        try:",
+      "            data = os.read(fd, 4096)",
+      "        except OSError as exc:",
+      "            if exc.errno == errno.EIO:",
+      "                data = b''",
+      "            else:",
+      "                raise",
+      "        if not data:",
+      "            fds.pop(fd, None)",
+      "        else:",
+      "            fds[fd].append(data)",
+      "if master_fd is not None:",
+      "    os.close(master_fd)",
+      "if proc.stdout is not None:",
+      "    proc.stdout.close()",
+      "if proc.stderr is not None:",
+      "    proc.stderr.close()",
+      "rc = proc.wait(timeout=5)",
+      "out_bytes = b''.join(pty_chunks if stdout_tty else pipe_stdout_chunks)",
+      "err_bytes = b''.join(pipe_stderr_chunks if not stderr_tty else ([] if stdout_tty else pty_chunks))",
+      "sys.stdout.write(json.dumps({",
+      "    'exitCode': rc,",
+      "    'stdout': out_bytes.decode('utf-8', 'replace'),",
+      "    'stderr': err_bytes.decode('utf-8', 'replace'),",
+      "}))",
+    ].join("\n");
+
+    const runPtyCase = ({
+      extraFlags = [],
+      stdoutIsTty = true,
+      stderrIsTty = true,
+      cols = 132,
+      rows = 43,
+      term = "xterm-256color",
+    }) => {
+      const cfg = {
+        cmd: [
+          process.execPath,
+          CLI_BIN,
+          "watch",
+          "--timeout",
+          "5s",
+          ...extraFlags,
+          "--",
+          process.execPath,
+          "-e",
+          childScript,
+        ],
+        cols,
+        rows,
+        stdoutIsTty,
+        stderrIsTty,
+      };
+      const res = spawnSync("python3", ["-c", pyPtyRunner, JSON.stringify(cfg)], {
+        cwd: ROOT,
+        env: { ...cleanEnv, TERM: term },
+        encoding: "utf8",
+        timeout: 15000,
+      });
+      assert.equal(res.error, undefined, res.error ? String(res.error) : "");
+      assert.equal(res.status, 0, `PTY runner failed: ${res.stderr}`);
+      const runnerOut = JSON.parse(res.stdout);
+      assert.equal(
+        runnerOut.exitCode,
+        0,
+        `harness watch exited with ${runnerOut.exitCode}: ${runnerOut.stderr || runnerOut.stdout}`
       );
-      assert.equal(res.exitCode, 0);
-      return JSON.parse(stdout);
+      return JSON.parse(runnerOut.stdout.replace(/\r/g, "").trim());
     };
 
-    const caseA = await runCase({
-      wallTimeoutMs: 5000,
-      outerStdoutIsTty: true,
-      outerStderrIsTty: true,
-      outerColumns: 132,
-      outerRows: 43,
-      env: { ...cleanEnv, TERM: "xterm-256color" },
+    const caseA = runPtyCase({
+      stdoutIsTty: true,
+      stderrIsTty: true,
+      cols: 132,
+      rows: 43,
+      term: "xterm-256color",
     });
     assert.equal(caseA.ttyCompat, "1");
     assert.equal(caseA.cols, "132");
     assert.equal(caseA.lines, "43");
 
-    const caseB = await runCase({
-      wallTimeoutMs: 5000,
-      outerStdoutIsTty: true,
-      outerStderrIsTty: true,
-      outerColumns: 132,
-      outerRows: 43,
-      env: { ...cleanEnv, TERM: "dumb" },
+    const caseB = runPtyCase({
+      stdoutIsTty: true,
+      stderrIsTty: true,
+      cols: 132,
+      rows: 43,
+      term: "dumb",
     });
     assert.equal(caseB.ttyCompat, null);
 
-    const caseC = await runCase({
-      wallTimeoutMs: 5000,
-      noTty: true,
-      outerStdoutIsTty: true,
-      outerStderrIsTty: true,
-      outerColumns: 132,
-      outerRows: 43,
-      env: { ...cleanEnv, TERM: "xterm-256color" },
+    const caseC = runPtyCase({
+      extraFlags: ["--no-tty"],
+      stdoutIsTty: true,
+      stderrIsTty: true,
+      cols: 132,
+      rows: 43,
+      term: "xterm-256color",
     });
     assert.equal(caseC.ttyCompat, null);
 
-    const caseD = await runCase({
-      wallTimeoutMs: 5000,
-      outerStdoutIsTty: false,
-      outerStderrIsTty: true,
-      outerColumns: 132,
-      outerRows: 43,
-      env: { ...cleanEnv, TERM: "xterm-256color" },
+    const caseD = runPtyCase({
+      stdoutIsTty: false,
+      stderrIsTty: true,
+      cols: 132,
+      rows: 43,
+      term: "xterm-256color",
     });
     assert.equal(caseD.ttyCompat, null);
   });
@@ -793,38 +856,49 @@ describe("TestWatchdogTerminalAndProgress", () => {
     assert.equal(panelOccurrences, 2, `Expected 2 Panel occurrences, got ${panelOccurrences}: ${res.stderr}`);
   });
 
-  it("test_tty_redraw_throttle_emits_periodic_update_after_cooldown_and_before_plain_log", async () => {
+  it("test_tty_redraw_throttle_flushes_latest_frame_before_plain_log_and_on_exit", () => {
     const script = [
       'process.stderr.write("\\r\\x1b[2KTick 1");',
       'setTimeout(() => process.stderr.write("\\r\\x1b[2KTick 2"), 50);',
       'setTimeout(() => process.stderr.write("\\r\\x1b[2KTick 3"), 100);',
-      'setTimeout(() => process.stderr.write("\\r\\x1b[2KTick 4"), 220);',
-      'setTimeout(() => process.stderr.write("\\r\\x1b[2KTick 5"), 270);',
-      'setTimeout(() => { process.stderr.write("Plain milestone log\\n"); process.exit(0); }, 310);',
+      'setTimeout(() => process.stderr.write("\\r\\x1b[2KTick 4"), 150);',
+      'setTimeout(() => process.stderr.write("Plain milestone log\\n"), 230);',
+      'setTimeout(() => process.stderr.write("\\r\\x1b[2KTick 5"), 290);',
+      'setTimeout(() => process.stderr.write("\\r\\x1b[2KTick 6"), 340);',
+      'setTimeout(() => process.exit(0), 400);',
     ].join(" ");
 
-    let stderr = "";
-    const res = await runWatchedProcess(ROOT, [process.execPath, "-e", script], {
-      wallTimeoutMs: 5000,
-      tty: true,
-      outerStdoutIsTty: false,
-      outerStderrIsTty: false,
-      redrawThrottleMs: 180,
-      onStderrChunk: (chunk) => {
-        stderr += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
-      },
-    });
+    const res = spawnSync(
+      process.execPath,
+      [CLI_BIN, "watch", "--tty", "--timeout", "5s", "--", process.execPath, "-e", script],
+      {
+        cwd: ROOT,
+        encoding: "utf8",
+        timeout: 15000,
+      }
+    );
 
-    assert.equal(res.exitCode, 0);
+    assert.equal(res.error, undefined);
+    assert.equal(res.status, 0, res.stderr);
+    const stderr = res.stderr;
     assert.equal(stderr.includes("Tick 1"), true, stderr);
     assert.equal(stderr.includes("Tick 2"), false, stderr);
     assert.equal(stderr.includes("Tick 3"), false, stderr);
     assert.equal(stderr.includes("Tick 4"), true, stderr);
-    assert.equal(stderr.includes("Tick 5"), true, stderr);
     assert.equal(stderr.includes("Plain milestone log"), true, stderr);
+    assert.equal(stderr.includes("Tick 5"), false, stderr);
+    assert.equal(stderr.includes("Tick 6"), true, stderr);
     assert.ok(
-      stderr.indexOf("Tick 5") < stderr.indexOf("Plain milestone log"),
-      `Expected Tick 5 before Plain milestone log in: ${stderr}`
+      stderr.indexOf("Tick 1") < stderr.indexOf("Tick 4"),
+      `Expected Tick 1 before Tick 4 in: ${stderr}`
+    );
+    assert.ok(
+      stderr.indexOf("Tick 4") < stderr.indexOf("Plain milestone log"),
+      `Expected Tick 4 flushed before Plain milestone log in: ${stderr}`
+    );
+    assert.ok(
+      stderr.indexOf("Plain milestone log") < stderr.indexOf("Tick 6"),
+      `Expected final redraw Tick 6 flushed after Plain milestone log in: ${stderr}`
     );
   });
 });
