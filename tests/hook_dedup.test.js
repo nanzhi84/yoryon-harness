@@ -20,11 +20,15 @@ function runCli(cwd, args, options = {}) {
 }
 
 function runGit(cwd, args, options = {}) {
+  const env = options.env
+    ? { HARNESS_BIN: CLI_BIN, ...options.env }
+    : { ...process.env, HARNESS_BIN: CLI_BIN };
   const res = spawnSync("git", args, {
     cwd,
     encoding: "utf8",
     timeout: 15000,
     ...options,
+    env,
   });
   assert.equal(res.error, undefined, res.error ? String(res.error) : "");
   return res;
@@ -1136,20 +1140,56 @@ describe("TestReadonlyShellUnwrapAndCursor", () => {
 
 describe("TestWatchHeredocAndSingleArgShell", () => {
   it("test_heredoc_regular_file_stdin_passes_through_while_pipe_stdin_closes", () => {
-    const zshCmd = [
-      `${ JSON.stringify(process.execPath) } ${ JSON.stringify(CLI_BIN) } watch --timeout 5s -- ${ JSON.stringify(process.execPath) } -e "const fs=require('fs'); console.log('LEN:'+fs.readFileSync(0,'utf8').trim())" << 'EOF'`,
-      "heredoc-payload-ok",
-      "EOF",
-    ].join("\n");
+    fs.mkdirSync(path.join(ROOT, "work"), { recursive: true });
+    const tmpDir = fs.mkdtempSync(path.join(ROOT, "work", "watch-stdin-"));
+    const inputFile = path.join(tmpDir, "input.txt");
+    fs.writeFileSync(inputFile, "heredoc-payload-ok\n", "utf8");
+    const fd = fs.openSync(inputFile, "r");
+    try {
+      const regFileRes = spawnSync(
+        process.execPath,
+        [
+          CLI_BIN,
+          "watch",
+          "--timeout",
+          "5s",
+          "--",
+          process.execPath,
+          "-e",
+          "const fs=require('fs'); console.log('LEN:'+fs.readFileSync(0,'utf8').trim())",
+        ],
+        {
+          cwd: ROOT,
+          stdio: [fd, "pipe", "pipe"],
+          encoding: "utf8",
+          timeout: 15000,
+        }
+      );
+      assert.equal(regFileRes.error, undefined);
+      assert.equal(regFileRes.status, 0, regFileRes.stderr + regFileRes.stdout);
+      assert.match(regFileRes.stdout, /LEN:heredoc-payload-ok/);
+    } finally {
+      fs.closeSync(fd);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
 
-    const heredocRes = spawnSync("/bin/zsh", ["-c", zshCmd], {
-      cwd: ROOT,
-      encoding: "utf8",
-      timeout: 15000,
-    });
-    assert.equal(heredocRes.error, undefined);
-    assert.equal(heredocRes.status, 0, heredocRes.stderr + heredocRes.stdout);
-    assert.match(heredocRes.stdout, /LEN:heredoc-payload-ok/);
+    const zshBin = ["/bin/zsh", "/usr/bin/zsh"].find((candidate) => fs.existsSync(candidate));
+    if (zshBin) {
+      const zshCmd = [
+        `${JSON.stringify(process.execPath)} ${JSON.stringify(CLI_BIN)} watch --timeout 5s -- ${JSON.stringify(process.execPath)} -e "const fs=require('fs'); console.log('LEN:'+fs.readFileSync(0,'utf8').trim())" << 'EOF'`,
+        "heredoc-payload-ok",
+        "EOF",
+      ].join("\n");
+
+      const heredocRes = spawnSync(zshBin, ["-c", zshCmd], {
+        cwd: ROOT,
+        encoding: "utf8",
+        timeout: 15000,
+      });
+      assert.equal(heredocRes.error, undefined);
+      assert.equal(heredocRes.status, 0, heredocRes.stderr + heredocRes.stdout);
+      assert.match(heredocRes.stdout, /LEN:heredoc-payload-ok/);
+    }
 
     // Pipe (non-regular-file) stdin must still receive immediate EOF without hanging
     const pipeRes = spawnSync(
@@ -1177,6 +1217,12 @@ describe("TestWatchHeredocAndSingleArgShell", () => {
   });
 
   it("test_single_string_command_runs_under_user_shell_with_pipefail", () => {
+    const zshBin = ["/bin/zsh", "/usr/bin/zsh"].find((candidate) => fs.existsSync(candidate));
+    const bashBin = ["/bin/bash", "/usr/bin/bash"].find((candidate) => fs.existsSync(candidate));
+    const userShell = zshBin || bashBin;
+    const versionVar = zshBin ? "ZSH_VERSION" : "BASH_VERSION";
+    assert.ok(userShell, "Expected zsh or bash to be installed for user shell test");
+
     const okRes = spawnSync(
       process.execPath,
       [
@@ -1185,11 +1231,11 @@ describe("TestWatchHeredocAndSingleArgShell", () => {
         "--timeout",
         "5s",
         "--",
-        'set -o pipefail; printf "ok:%s\\n" "${ZSH_VERSION:-missing}" | cat',
+        `set -o pipefail; printf "ok:%s\\n" "\${${versionVar}:-missing}" | cat`,
       ],
       {
         cwd: ROOT,
-        env: { ...process.env, SHELL: "/bin/zsh" },
+        env: { ...process.env, SHELL: userShell },
         encoding: "utf8",
         timeout: 15000,
       }
@@ -1199,7 +1245,7 @@ describe("TestWatchHeredocAndSingleArgShell", () => {
     assert.doesNotMatch(
       okRes.stdout.trim(),
       /^ok:missing$/,
-      "Single-string command must execute under $SHELL (/bin/zsh) rather than hardcoded /bin/sh"
+      `Single-string command must execute under $SHELL (${userShell}) rather than hardcoded /bin/sh`
     );
     assert.match(okRes.stdout.trim(), /^ok:\d+\./);
 
@@ -1208,7 +1254,7 @@ describe("TestWatchHeredocAndSingleArgShell", () => {
       [CLI_BIN, "watch", "--timeout", "5s", "--", "set -o pipefail; false | cat"],
       {
         cwd: ROOT,
-        env: { ...process.env, SHELL: "/bin/zsh" },
+        env: { ...process.env, SHELL: userShell },
         encoding: "utf8",
         timeout: 15000,
       }

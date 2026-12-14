@@ -1,3 +1,22 @@
+const KNOWN_LEGACY_BASES = {
+  "# yoryon-harness pre-commit hook": `# yoryon-harness pre-commit hook
+if command -v harness >/dev/null 2>&1; then
+  harness hook run --staged
+elif [ -f "./bin/harness.js" ]; then
+  node ./bin/harness.js hook run --staged
+fi
+`,
+  "# yoryon-harness reference-transaction hook": `# yoryon-harness reference-transaction hook
+if [ "$1" = "committed" ]; then
+  if command -v harness >/dev/null 2>&1; then
+    harness clean --worktrees --quiet >/dev/null 2>&1 || true
+  elif [ -f "./bin/harness.js" ]; then
+    node ./bin/harness.js clean --worktrees --quiet >/dev/null 2>&1 || true
+  fi
+fi
+`,
+};
+
 /** Replace only the owned block; preserve surrounding user bytes exactly. */
 export function updateHookScript(existing, marker, snippet) {
   const endMarker = `# end ${marker.slice(2)}`;
@@ -18,10 +37,25 @@ export function updateHookScript(existing, marker, snippet) {
   } else {
     // Persisted hooks predate end markers. Recognize released snippets exactly;
     // never infer a shell block boundary from arbitrary user code.
-    const legacy = snippet.slice(0, snippet.indexOf(endMarker));
-    const withoutPath = legacy.replace(/^export PATH=.*\n/m, "");
-    const oldPath = 'export PATH="$PWD/.venv/bin:$HOME/.local/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"\n';
-    const candidates = [legacy, withoutPath, withoutPath.replace(`${marker}\n`, `${marker}\n${oldPath}`)];
+    const endIdx = snippet.indexOf(endMarker);
+    const currentWithoutEnd = endIdx !== -1 ? snippet.slice(0, endIdx) : snippet;
+    const oldPath =
+      'export PATH="$PWD/.venv/bin:$HOME/.local/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"\n';
+    const currentPath =
+      'export PATH="$PWD/.venv/bin:$PWD/node_modules/.bin:$HOME/.cargo/bin:$HOME/.local/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"\n';
+    const baseBodies = [currentWithoutEnd];
+    if (KNOWN_LEGACY_BASES[marker]) {
+      baseBodies.push(KNOWN_LEGACY_BASES[marker]);
+    }
+    const candidates = baseBodies.flatMap((raw) => {
+      const withoutPath = raw.replace(/^export PATH=.*\n/m, "");
+      return [
+        raw,
+        withoutPath,
+        withoutPath.replace(`${marker}\n`, `${marker}\n${oldPath}`),
+        withoutPath.replace(`${marker}\n`, `${marker}\n${currentPath}`),
+      ];
+    });
     const variants = candidates.flatMap((body) => [
       body,
       body.replaceAll("hook run --staged", "hook run"),

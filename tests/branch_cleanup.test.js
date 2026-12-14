@@ -18,6 +18,7 @@ function createTestEnv(sandboxDir) {
   return {
     ...process.env,
     PATH: `${binDir}:${process.env.PATH || ""}`,
+    HARNESS_BIN: CLI_BIN,
     HARNESS_WORKTREE_COOLDOWN_MS: "0",
   };
 }

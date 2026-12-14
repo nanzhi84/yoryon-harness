@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { checkStaticTypes } from "./hook-checks.js";
 import { updateHookScript } from "./hook-script.js";
 import {
@@ -20,16 +21,34 @@ import {
   resolveGitCommonDir,
 } from "./clean.js";
 
+const INSTALLED_CLI_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../bin/harness.js"
+);
+
+function quotePosixShell(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
+const QUOTED_CLI_PATH = quotePosixShell(INSTALLED_CLI_PATH);
+
 export const HOOK_PATH_EXPORT =
   'export PATH="$PWD/.venv/bin:$PWD/node_modules/.bin:$HOME/.cargo/bin:$HOME/.local/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"';
 
 const PRE_COMMIT_MARKER = "# yoryon-harness pre-commit hook";
 const PRE_COMMIT_SNIPPET = `${PRE_COMMIT_MARKER}
 ${HOOK_PATH_EXPORT}
-if command -v harness >/dev/null 2>&1; then
+if [ -n "\${HARNESS_BIN:-}" ] && [ -f "$HARNESS_BIN" ]; then
+  node "$HARNESS_BIN" hook run --staged
+elif command -v harness >/dev/null 2>&1; then
   harness hook run --staged
 elif [ -f "./bin/harness.js" ]; then
   node ./bin/harness.js hook run --staged
+elif [ -f ${QUOTED_CLI_PATH} ]; then
+  node ${QUOTED_CLI_PATH} hook run --staged
+else
+  printf '%s\\n' '[yoryon-harness] pre-commit hook failed: harness CLI not found (checked HARNESS_BIN, PATH, ./bin/harness.js, and installed CLI path).' >&2
+  exit 1
 fi
 # end yoryon-harness pre-commit hook
 `;
@@ -38,10 +57,14 @@ const REF_TX_MARKER = "# yoryon-harness reference-transaction hook";
 const REF_TX_SNIPPET = `${REF_TX_MARKER}
 ${HOOK_PATH_EXPORT}
 if [ "$1" = "committed" ]; then
-  if command -v harness >/dev/null 2>&1; then
+  if [ -n "\${HARNESS_BIN:-}" ] && [ -f "$HARNESS_BIN" ]; then
+    node "$HARNESS_BIN" clean --worktrees --quiet >/dev/null 2>&1 || true
+  elif command -v harness >/dev/null 2>&1; then
     harness clean --worktrees --quiet >/dev/null 2>&1 || true
   elif [ -f "./bin/harness.js" ]; then
     node ./bin/harness.js clean --worktrees --quiet >/dev/null 2>&1 || true
+  elif [ -f ${QUOTED_CLI_PATH} ]; then
+    node ${QUOTED_CLI_PATH} clean --worktrees --quiet >/dev/null 2>&1 || true
   fi
 fi
 # end yoryon-harness reference-transaction hook

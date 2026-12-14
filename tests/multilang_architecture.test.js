@@ -9,7 +9,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 const CLI_BIN = path.join(REPO_ROOT, "bin", "harness.js");
 
 function cleanEnvWithoutProtectedOverride(extraEnv = {}) {
-  const env = { ...process.env, ...extraEnv };
+  const env = { ...process.env, HARNESS_BIN: CLI_BIN, ...extraEnv };
   if (!("HARNESS_ALLOW_PROTECTED" in extraEnv)) {
     delete env.HARNESS_ALLOW_PROTECTED;
   }

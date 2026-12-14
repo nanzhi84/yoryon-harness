@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -1073,11 +1074,15 @@ describe("TestUniversalHarness", () => {
     0
   );
   // Without HARNESS_ALLOW_PROTECTED=1, pre-commit hook blocks committing changes to protectedPaths
+  const envWithoutProtected = { ...process.env, HARNESS_BIN: CLI_BIN };
+  delete envWithoutProtected.HARNESS_ALLOW_PROTECTED;
+  delete envWithoutProtected.HARNESS_ALLOW_PROTECTED_PATHS;
   assert.equal(
     spawnSync("git", ["commit", "-m", "chore: lock verifiers and matrix baseline"], {
       cwd: sandboxRoot,
       encoding: "utf8",
       timeout: 5000,
+      env: envWithoutProtected,
     }).status,
     1,
     "pre-commit hook must block committing protectedPaths without HARNESS_ALLOW_PROTECTED=1"
@@ -1088,7 +1093,7 @@ describe("TestUniversalHarness", () => {
       cwd: sandboxRoot,
       encoding: "utf8",
       timeout: 5000,
-      env: { ...process.env, HARNESS_ALLOW_PROTECTED: "1" },
+      env: { ...envWithoutProtected, HARNESS_ALLOW_PROTECTED: "1" },
     }).status,
     0
   );
@@ -1725,6 +1730,227 @@ describe("TestLeanDocsAndRemovedRulesContract", () => {
       assert.equal(report.ok, true);
       assert.deepEqual(report.diagnostics, []);
     });
+  });
+});
+
+describe("TestPreCommitHookCleanEnvResolution", () => {
+  function buildCleanCiEnv(tempRoot) {
+    const emptyHome = path.join(tempRoot, "empty-home");
+    const cleanBin = path.join(tempRoot, "clean-bin");
+    fs.mkdirSync(emptyHome, { recursive: true });
+    fs.mkdirSync(cleanBin, { recursive: true });
+
+    const gitLookup = spawnSync("/bin/sh", ["-c", "command -v git"], {
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(gitLookup.status, 0, "git binary must be resolvable on host PATH");
+    const gitBin = gitLookup.stdout.trim();
+
+    fs.symlinkSync(process.execPath, path.join(cleanBin, "node"));
+    fs.symlinkSync(gitBin, path.join(cleanBin, "git"));
+
+    const cleanEnv = {
+      HOME: emptyHome,
+      PATH: `${cleanBin}:/usr/bin:/bin`,
+      TMPDIR: os.tmpdir(),
+    };
+
+    const probe = spawnSync(
+      "/bin/sh",
+      ["-c", 'export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$PATH"; command -v harness'],
+      { env: cleanEnv, encoding: "utf8", timeout: 5000 }
+    );
+    assert.notEqual(
+      probe.status,
+      0,
+      `Clean CI env must not have global harness on PATH, found: ${probe.stdout}`
+    );
+
+    return cleanEnv;
+  }
+
+  it("test_pre_commit_hook_blocks_protected_paths_without_global_harness_or_harness_bin", () => {
+    fs.mkdirSync(path.join(REPO_ROOT, "work"), { recursive: true });
+    const tempRoot = fs.mkdtempSync(path.join(REPO_ROOT, "work", "clean-ci-hook-"));
+    const sandbox = path.join(tempRoot, "repo");
+    fs.mkdirSync(sandbox, { recursive: true });
+
+    try {
+      const cleanEnv = buildCleanCiEnv(tempRoot);
+
+      assert.equal(
+        spawnSync("git", ["init", "-q"], {
+          cwd: sandbox,
+          env: cleanEnv,
+          encoding: "utf8",
+          timeout: 5000,
+        }).status,
+        0
+      );
+      assert.equal(
+        spawnSync("git", ["config", "user.name", "Harness CI Test"], {
+          cwd: sandbox,
+          env: cleanEnv,
+          encoding: "utf8",
+          timeout: 5000,
+        }).status,
+        0
+      );
+      assert.equal(
+        spawnSync("git", ["config", "user.email", "ci@example.com"], {
+          cwd: sandbox,
+          env: cleanEnv,
+          encoding: "utf8",
+          timeout: 5000,
+        }).status,
+        0
+      );
+
+      const initRes = runCli(sandbox, ["init"], { env: cleanEnv });
+      assert.equal(initRes.status, 0, initRes.stderr + initRes.stdout);
+
+      const preCommitPath = path.join(sandbox, ".git", "hooks", "pre-commit");
+      const firstHookBytes = fs.readFileSync(preCommitPath, "utf8");
+      assert.ok(
+        firstHookBytes.includes(CLI_BIN),
+        "Installed pre-commit hook must embed resolved CLI fallback path"
+      );
+
+      // Re-running hook install must be strictly idempotent
+      const reinstallRes = runCli(sandbox, ["hook", "install", "--git"], { env: cleanEnv });
+      assert.equal(reinstallRes.status, 0, reinstallRes.stderr + reinstallRes.stdout);
+      assert.equal(
+        fs.readFileSync(preCommitPath, "utf8"),
+        firstHookBytes,
+        "Reinstalling git hooks must be idempotent"
+      );
+
+      // Configure protectedPaths and stage a protected verifier file
+      const verifierFile = path.join(sandbox, "tests", "verifiers", "baseline.js");
+      fs.mkdirSync(path.dirname(verifierFile), { recursive: true });
+      fs.writeFileSync(verifierFile, "export const ok = true;\n", "utf8");
+      fs.writeFileSync(
+        path.join(sandbox, ".agents", "harness.json"),
+        JSON.stringify({ protectedPaths: ["tests/verifiers/**"] }, null, 2) + "\n",
+        "utf8"
+      );
+      assert.equal(
+        spawnSync("git", ["add", "-A"], {
+          cwd: sandbox,
+          env: cleanEnv,
+          encoding: "utf8",
+          timeout: 5000,
+        }).status,
+        0
+      );
+
+      // Without HARNESS_BIN and without global harness on PATH, pre-commit must STILL block protectedPaths
+      const blockedCommit = spawnSync("git", ["commit", "-m", "chore: blocked protected"], {
+        cwd: sandbox,
+        env: cleanEnv,
+        encoding: "utf8",
+        timeout: 15000,
+      });
+      assert.equal(
+        blockedCommit.status,
+        1,
+        `pre-commit must block protectedPaths in clean env without global harness or HARNESS_BIN; stdout=${blockedCommit.stdout} stderr=${blockedCommit.stderr}`
+      );
+      assert.match(blockedCommit.stderr, /TST003/);
+
+      // With HARNESS_ALLOW_PROTECTED=1, commit succeeds
+      const allowedCommit = spawnSync("git", ["commit", "-m", "chore: allowed protected"], {
+        cwd: sandbox,
+        env: { ...cleanEnv, HARNESS_ALLOW_PROTECTED: "1" },
+        encoding: "utf8",
+        timeout: 15000,
+      });
+      assert.equal(
+        allowedCommit.status,
+        0,
+        `pre-commit should pass with HARNESS_ALLOW_PROTECTED=1; stdout=${allowedCommit.stdout} stderr=${allowedCommit.stderr}`
+      );
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("test_pre_commit_hook_fails_closed_when_cli_cannot_be_resolved", () => {
+    fs.mkdirSync(path.join(REPO_ROOT, "work"), { recursive: true });
+    const tempRoot = fs.mkdtempSync(path.join(REPO_ROOT, "work", "clean-ci-failclosed-"));
+    const sandbox = path.join(tempRoot, "repo");
+    fs.mkdirSync(sandbox, { recursive: true });
+
+    try {
+      const cleanEnv = buildCleanCiEnv(tempRoot);
+
+      assert.equal(
+        spawnSync("git", ["init", "-q"], {
+          cwd: sandbox,
+          env: cleanEnv,
+          encoding: "utf8",
+          timeout: 5000,
+        }).status,
+        0
+      );
+      assert.equal(
+        spawnSync("git", ["config", "user.name", "Harness CI Test"], {
+          cwd: sandbox,
+          env: cleanEnv,
+          encoding: "utf8",
+          timeout: 5000,
+        }).status,
+        0
+      );
+      assert.equal(
+        spawnSync("git", ["config", "user.email", "ci@example.com"], {
+          cwd: sandbox,
+          env: cleanEnv,
+          encoding: "utf8",
+          timeout: 5000,
+        }).status,
+        0
+      );
+
+      const initRes = runCli(sandbox, ["init"], { env: cleanEnv });
+      assert.equal(initRes.status, 0, initRes.stderr + initRes.stdout);
+
+      // Simulate relocated/deleted installed CLI path while no HARNESS_BIN, no PATH harness, no ./bin/harness.js
+      const preCommitPath = path.join(sandbox, ".git", "hooks", "pre-commit");
+      const brokenHook = fs
+        .readFileSync(preCommitPath, "utf8")
+        .replaceAll(CLI_BIN, "/nonexistent/yoryon-harness/bin/harness.js");
+      fs.writeFileSync(preCommitPath, brokenHook, { encoding: "utf8", mode: 0o755 });
+
+      assert.equal(
+        spawnSync("git", ["add", "-A"], {
+          cwd: sandbox,
+          env: cleanEnv,
+          encoding: "utf8",
+          timeout: 5000,
+        }).status,
+        0
+      );
+
+      const failClosedCommit = spawnSync("git", ["commit", "-m", "chore: fail closed check"], {
+        cwd: sandbox,
+        env: cleanEnv,
+        encoding: "utf8",
+        timeout: 15000,
+      });
+      assert.equal(
+        failClosedCommit.status,
+        1,
+        `pre-commit must fail closed (exit 1) when CLI cannot be resolved; stdout=${failClosedCommit.stdout} stderr=${failClosedCommit.stderr}`
+      );
+      assert.match(
+        failClosedCommit.stderr,
+        /\[yoryon-harness\] pre-commit hook failed: harness CLI not found/
+      );
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 });
 

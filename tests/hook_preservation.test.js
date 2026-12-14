@@ -36,7 +36,12 @@ fi
 };
 
 function run(cwd, command, args) {
-  const result = spawnSync(command, args, { cwd, encoding: "utf8", timeout: 30000 });
+  const result = spawnSync(command, args, {
+    cwd,
+    encoding: "utf8",
+    timeout: 30000,
+    env: { ...process.env, HARNESS_BIN: path.join(root, "bin/harness.js") },
+  });
   assert.equal(result.error, undefined);
   assert.equal(result.status, 0, result.stderr + result.stdout);
   return result;
