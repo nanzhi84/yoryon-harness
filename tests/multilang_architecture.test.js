@@ -214,6 +214,98 @@ describe("TestSwiftArchitectureAnalysis", () => {
     });
   });
 
+  it("test_swift_package_target_and_explicit_modules_avoid_system_module_false_positives", () => {
+    withInitializedSandbox("swift-ast001-fallback-", (sandbox) => {
+      writeFileEnsuringDir(
+        path.join(sandbox, "app", "Package.swift"),
+        [
+          "// swift-tools-version: 5.9",
+          "import PackageDescription",
+          "",
+          "let package = Package(",
+          '    name: "MyApp",',
+          "    targets: [",
+          "        .target(",
+          '            name: "MyAppFoundation",',
+          '            path: "Sources/Foundation"',
+          "        ),",
+          "        .target(",
+          '            name: "MyAppCore",',
+          '            path: "Sources/Core"',
+          "        ),",
+          "    ]",
+          ")",
+          "",
+        ].join("\n")
+      );
+
+      writeFileEnsuringDir(
+        path.join(sandbox, ".agents", "harness.json"),
+        JSON.stringify(
+          {
+            rootAllowlist: ["app"],
+            architecture: {
+              layers: [
+                { name: "foundation", path: "app/Sources/Foundation", allowImportsFrom: [] },
+                {
+                  name: "ui",
+                  path: "app/Sources/SwiftUI",
+                  modules: ["MyAppUI"],
+                  allowImportsFrom: [],
+                },
+                { name: "core", path: "app/Sources/Core", allowImportsFrom: [] },
+              ],
+            },
+          },
+          null,
+          2
+        )
+      );
+
+      writeFileEnsuringDir(
+        path.join(sandbox, "app", "Sources", "Foundation", "Helpers.swift"),
+        "import Foundation\npublic struct Helpers {}\n"
+      );
+      writeFileEnsuringDir(
+        path.join(sandbox, "app", "Sources", "SwiftUI", "Canvas.swift"),
+        "import SwiftUI\npublic struct Canvas {}\n"
+      );
+      const coreFile = path.join(sandbox, "app", "Sources", "Core", "Engine.swift");
+      writeFileEnsuringDir(
+        coreFile,
+        ["import Foundation", "import SwiftUI", "public struct Engine {}", ""].join("\n")
+      );
+
+      const cleanRes = runDoctorJson(sandbox);
+      assert.equal(
+        cleanRes.status,
+        0,
+        `System imports Foundation/SwiftUI must not falsely match authoritative Package.swift target or explicit modules, got: ${JSON.stringify(cleanRes.report.diagnostics)}`
+      );
+      assert.equal(cleanRes.report.diagnostics.some((d) => d.code === "AST001"), false);
+
+      // Importing the actual authoritative module names must still fail AST001
+      writeFileEnsuringDir(
+        coreFile,
+        ["import MyAppFoundation", "import MyAppUI", "public struct Engine {}", ""].join("\n")
+      );
+      const failRes = runDoctorJson(sandbox);
+      assert.notEqual(failRes.status, 0, "Disallowed imports of MyAppFoundation/MyAppUI must fail AST001");
+      assert.ok(
+        failRes.report.diagnostics.some(
+          (d) => d.code === "AST001" && d.file === "app/Sources/Core/Engine.swift" && d.line === 1
+        ),
+        `Expected AST001 on Engine.swift:1, got: ${JSON.stringify(failRes.report.diagnostics)}`
+      );
+      assert.ok(
+        failRes.report.diagnostics.some(
+          (d) => d.code === "AST001" && d.file === "app/Sources/Core/Engine.swift" && d.line === 2
+        ),
+        `Expected AST001 on Engine.swift:2, got: ${JSON.stringify(failRes.report.diagnostics)}`
+      );
+    });
+  });
+
   it("test_swift_core_cleanliness_catches_forbidden_patterns_and_respects_comments_and_ignore", () => {
     withInitializedSandbox("swift-ast002-", (sandbox) => {
       writeFileEnsuringDir(
@@ -535,6 +627,85 @@ describe("TestRustArchitectureAnalysis", () => {
           (d) => d.code === "AST001" && d.file === "src/data/mod.rs" && d.line === 1
         ),
         `Expected AST001 on src/data/mod.rs:1, got: ${JSON.stringify(failRes.report.diagnostics)}`
+      );
+    });
+  });
+
+  it("test_rust_src_module_avoids_external_crate_collision_and_scopes_workspace_crates", () => {
+    withInitializedSandbox("rust-ast001-external-", (sandbox) => {
+      writeFileEnsuringDir(
+        path.join(sandbox, "crates", "svc-a", "Cargo.toml"),
+        '[package]\nname = "svc-a"\nversion = "0.1.0"\nedition = "2021"\n'
+      );
+      writeFileEnsuringDir(
+        path.join(sandbox, "crates", "svc-b", "Cargo.toml"),
+        '[package]\nname = "svc-b"\nversion = "0.1.0"\nedition = "2021"\n'
+      );
+      writeFileEnsuringDir(
+        path.join(sandbox, ".agents", "harness.json"),
+        JSON.stringify(
+          {
+            rootAllowlist: ["crates"],
+            architecture: {
+              layers: [
+                { name: "svc-a-http", path: "crates/svc-a/src/http", allowImportsFrom: [] },
+                { name: "svc-a-core", path: "crates/svc-a/src/core", allowImportsFrom: [] },
+                { name: "svc-b-core", path: "crates/svc-b/src/core", allowImportsFrom: [] },
+              ],
+            },
+          },
+          null,
+          2
+        )
+      );
+
+      writeFileEnsuringDir(
+        path.join(sandbox, "crates", "svc-a", "src", "http", "mod.rs"),
+        "pub struct Client;\n"
+      );
+      const svcACore = path.join(sandbox, "crates", "svc-a", "src", "core", "mod.rs");
+      writeFileEnsuringDir(
+        svcACore,
+        ["use http::StatusCode;", "pub fn ok() -> StatusCode { StatusCode::OK }", ""].join("\n")
+      );
+      writeFileEnsuringDir(
+        path.join(sandbox, "crates", "svc-b", "src", "core", "mod.rs"),
+        ["use http::StatusCode;", "use crate::http::LocalClient;", ""].join("\n")
+      );
+
+      // External `use http::StatusCode;` and sibling crate's own `use crate::http::LocalClient;` must NOT collide with `crates/svc-a/src/http`
+      const cleanRes = runDoctorJson(sandbox);
+      assert.equal(
+        cleanRes.status,
+        0,
+        `External crate 'http' and sibling crate 'crate::http' must not collide with svc-a/src/http, got: ${JSON.stringify(cleanRes.report.diagnostics)}`
+      );
+      assert.equal(cleanRes.report.diagnostics.some((d) => d.code === "AST001"), false);
+
+      // Same-crate `crate::http::Client` and named-crate `svc_a::http::Client` MUST still fail AST001
+      writeFileEnsuringDir(
+        svcACore,
+        ["use crate::http::Client;", "use svc_a::http::Client as NamedClient;", ""].join("\n")
+      );
+      const failRes = runDoctorJson(sandbox);
+      assert.notEqual(failRes.status, 0, "Disallowed crate::http and svc_a::http imports must fail AST001");
+      assert.ok(
+        failRes.report.diagnostics.some(
+          (d) =>
+            d.code === "AST001" &&
+            d.file === "crates/svc-a/src/core/mod.rs" &&
+            d.line === 1
+        ),
+        `Expected AST001 on crates/svc-a/src/core/mod.rs:1, got: ${JSON.stringify(failRes.report.diagnostics)}`
+      );
+      assert.ok(
+        failRes.report.diagnostics.some(
+          (d) =>
+            d.code === "AST001" &&
+            d.file === "crates/svc-a/src/core/mod.rs" &&
+            d.line === 2
+        ),
+        `Expected AST001 on crates/svc-a/src/core/mod.rs:2, got: ${JSON.stringify(failRes.report.diagnostics)}`
       );
     });
   });

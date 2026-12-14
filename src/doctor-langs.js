@@ -780,11 +780,9 @@ export function resolveLanguageLayerMetadata(targetRoot, normalizedLayers) {
       }
     }
 
-    // 1. Swift (Package.swift + fallback layer name / path basename)
+    // 1. Swift (Package.swift + fallback layer name / path basename only when no target/modules matched)
     const swiftModules = new Set(explicitModules);
-    if (layer.name) swiftModules.add(String(layer.name).trim());
-    const baseName = path.posix.basename(relPath).replace(/\.swift$/i, "");
-    if (baseName) swiftModules.add(baseName);
+    let matchedSwiftTarget = false;
 
     const pkgSwiftAbs = findNearestFileInAncestors(rootAbs, relPath, "Package.swift");
     if (pkgSwiftAbs) {
@@ -799,8 +797,15 @@ export function resolveLanguageLayerMetadata(targetRoot, normalizedLayers) {
           (relPath && t.resolvedRel.startsWith(`${relPath}/`))
         ) {
           swiftModules.add(t.name);
+          matchedSwiftTarget = true;
         }
       }
+    }
+
+    if (!matchedSwiftTarget && explicitModules.size === 0) {
+      if (layer.name) swiftModules.add(String(layer.name).trim());
+      const baseName = path.posix.basename(relPath).replace(/\.swift$/i, "");
+      if (baseName) swiftModules.add(baseName);
     }
 
     // 2. Go (go.mod)
@@ -857,7 +862,6 @@ export function resolveLanguageLayerMetadata(targetRoot, normalizedLayers) {
         const modSuffix = cleanedFromCargo.slice("src/".length).replace(/\//g, "::");
         if (modSuffix) {
           rustModPaths.add(`crate::${modSuffix}`);
-          rustModPaths.add(modSuffix);
           for (const crateName of crateNames) {
             rustModPaths.add(`${crateName}::${modSuffix}`);
           }
@@ -871,7 +875,6 @@ export function resolveLanguageLayerMetadata(targetRoot, normalizedLayers) {
       if (cleaned && cleaned !== "lib" && cleaned !== "main") {
         const modSuffix = cleaned.replace(/\//g, "::");
         rustModPaths.add(`crate::${modSuffix}`);
-        rustModPaths.add(modSuffix);
       }
     }
 
