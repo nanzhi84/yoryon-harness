@@ -46,6 +46,14 @@ describe("TestUniversalHarness", () => {
 
   // 3. harness adr new + harness adr supersede
   assert.equal(runCli(sandboxRoot, ["adr", "new", "use-postgres"]).status, 0);
+  const adr0001Path = path.join(sandboxRoot, "docs", "adr", "0001-use-postgres.md");
+  fs.writeFileSync(
+    adr0001Path,
+    fs
+      .readFileSync(adr0001Path, "utf8")
+      .replace(/<!--[\s\S]*?-->/g, "Documented architectural context, decision, and impact."),
+    "utf8"
+  );
   assert.equal(
     runCli(sandboxRoot, [
       "adr",
@@ -57,9 +65,23 @@ describe("TestUniversalHarness", () => {
     ]).status,
     0
   );
+  const adr0002Path = path.join(sandboxRoot, "docs", "adr", "0002-migrate-to-supabase.md");
+  fs.writeFileSync(
+    adr0002Path,
+    fs
+      .readFileSync(adr0002Path, "utf8")
+      .replace(/<!--[\s\S]*?-->/g, "Documented migration context, decision, and consequences."),
+    "utf8"
+  );
   assert.equal(runCli(sandboxRoot, ["doctor"]).status, 0);
 
   // 4. Unindexed file in docs/reference/ triggers REF001
+  fs.mkdirSync(path.join(sandboxRoot, ".agents"), { recursive: true });
+  fs.writeFileSync(
+    path.join(sandboxRoot, ".agents", "harness.json"),
+    JSON.stringify({ docs: { allowlist: { reference: ["vendor-api.pdf"] } } }, null, 2),
+    "utf8"
+  );
   fs.writeFileSync(path.join(sandboxRoot, "docs/reference/vendor-api.pdf"), "dummy", "utf8");
   const refFail = JSON.parse(runCli(sandboxRoot, ["doctor", "--json"]).stdout);
   assert.ok(refFail.diagnostics.some((d) => d.code === "REF001"));
@@ -264,8 +286,13 @@ describe("TestUniversalHarness", () => {
     '[project]\nname = "sandbox-app"\nversion = "0.1.0"\n',
     "utf8"
   );
-  fs.writeFileSync(path.join(sandboxRoot, ".agents", "harness.json"),
-    JSON.stringify({ rootAllowlist: [".venv", "node_modules"] }));
+  fs.writeFileSync(
+    path.join(sandboxRoot, ".agents", "harness.json"),
+    JSON.stringify({
+      rootAllowlist: [".venv", "node_modules"],
+      docs: { allowlist: { reference: ["vendor-api.pdf"] } },
+    })
+  );
   const venvBinDir = path.join(sandboxRoot, ".venv", "bin");
   fs.mkdirSync(venvBinDir, { recursive: true });
 
@@ -571,6 +598,7 @@ describe("TestUniversalHarness", () => {
     JSON.stringify(
       {
         rootAllowlist: [".venv", "node_modules"],
+        docs: { allowlist: { reference: ["vendor-api.pdf"] } },
         worktreeAgents: [
           {
             agent: "custom-agent",
@@ -724,6 +752,7 @@ describe("TestUniversalHarness", () => {
     JSON.stringify(
       {
         rootAllowlist: [".venv", "node_modules"],
+        docs: { allowlist: { reference: ["vendor-api.pdf"] } },
         worktreeSharedPaths: ["tests/fixtures", ".env.test"],
       },
       null,
@@ -774,8 +803,13 @@ describe("TestUniversalHarness", () => {
   const genericRootDirs = [".git", ".agents", "bin", "src", "docs", "tests", "work", "artifacts", "experiments", "dist"];
   const projectRootDirs = [".github", ".vscode", "node_modules", "apps", "packages", "public", "templates", "tools", "config", "prisma", "build"];
   const originalIgnore = fs.readFileSync(path.join(sandboxRoot, ".gitignore"), "utf8");
-  fs.writeFileSync(path.join(sandboxRoot, ".agents", "harness.json"),
-    JSON.stringify({ rootAllowlist: [".venv"] }));
+  fs.writeFileSync(
+    path.join(sandboxRoot, ".agents", "harness.json"),
+    JSON.stringify({
+      rootAllowlist: [".venv"],
+      docs: { allowlist: { reference: ["vendor-api.pdf"] } },
+    })
+  );
   for (const name of projectRootDirs) {
     assert.equal(spawnSync("git", ["check-ignore", "--", `${name}/`], {
       cwd: sandboxRoot, encoding: "utf8", timeout: 5000,
@@ -824,9 +858,10 @@ describe("TestUniversalHarness", () => {
   assert.ok(rootPngDiag, "Stray root binary screenshot frame_00.png must trigger DIR001");
   assert.ok(
     rootPngDiag.fix &&
-      rootPngDiag.fix.includes("docs/reference/") &&
+      rootPngDiag.fix.includes("work/") &&
+      !rootPngDiag.fix.includes("docs/reference/") &&
       !rootPngDiag.fix.includes("docs/assets/"),
-    "Root binary file DIR001 fix hint must suggest 'docs/reference/' or 'work/' rather than 'docs/assets/'"
+    "Root binary file DIR001 fix hint must suggest 'work/' or 'rootAllowlist' rather than 'docs/reference/' or 'docs/assets/'"
   );
 
   // Explicit project rootAllowlist entries clear root DIR001 for files and directories
@@ -834,7 +869,14 @@ describe("TestUniversalHarness", () => {
   fs.rmSync(rogueAssetsDir, { recursive: true, force: true });
   fs.writeFileSync(
     path.join(sandboxRoot, ".agents", "harness.json"),
-    JSON.stringify({ rootAllowlist: [".venv", "frame_*.png", "scripts", ...projectRootDirs] }, null, 2),
+    JSON.stringify(
+      {
+        rootAllowlist: [".venv", "frame_*.png", "scripts", ...projectRootDirs],
+        docs: { allowlist: { reference: ["vendor-api.pdf"] } },
+      },
+      null,
+      2
+    ),
     "utf8"
   );
   const projectConfigPath = path.join(sandboxRoot, ".agents", "harness.json");
@@ -866,11 +908,15 @@ describe("TestUniversalHarness", () => {
     "根据你的要求 see [dead](missing.md)\n",
     "utf8"
   );
-  const gitAwareReport = JSON.parse(runCli(sandboxRoot, ["doctor", "--json"]).stdout);
+  const gitAwareReport = JSON.parse(
+    runCli(sandboxRoot, ["doctor", "--json"], {
+      env: { ...process.env, HARNESS_ALLOW_PROTECTED: "1" },
+    }).stdout
+  );
   assert.equal(
     gitAwareReport.diagnostics.length,
     0,
-    "Git-ignored directory custom_venv/ must not trigger DIR001, LNK001, or VOX001"
+    `Git-ignored directory custom_venv/ must not trigger DIR001, LNK001, or VOX001, got: ${JSON.stringify(gitAwareReport.diagnostics)}`
   );
   fs.rmSync(customVenvDir, { recursive: true, force: true });
 
@@ -993,6 +1039,12 @@ describe("TestUniversalHarness", () => {
     JSON.stringify(
       {
         rootAllowlist: [".venv", "node_modules"],
+        docs: {
+          allowlist: {
+            reference: ["vendor-api.pdf"],
+            runbooks: ["source-adaptation-matrix.csv"],
+          },
+        },
         protectedPaths: ["tests/verifiers/**"],
         protectedMatrices: [
           {
@@ -1175,6 +1227,12 @@ describe("TestUniversalHarness", () => {
     JSON.stringify(
       {
         rootAllowlist: [".venv", "node_modules"],
+        docs: {
+          allowlist: {
+            reference: ["vendor-api.pdf"],
+            runbooks: ["source-adaptation-matrix.csv"],
+          },
+        },
         architecture: {
           layers: [
             { name: "cleaners", path: "src/wlh/cleaners/**", allowImportsFrom: [] },
@@ -1232,7 +1290,14 @@ describe("TestUniversalHarness", () => {
   );
 
   fs.rmSync(path.join(sandboxRoot, "src"), { recursive: true, force: true });
-  fs.writeFileSync(path.join(sandboxRoot, ".agents", "harness.json"), JSON.stringify({ rootAllowlist: [".venv", "node_modules"] }), "utf8");
+  assert.equal(
+    spawnSync("git", ["checkout", "HEAD", "--", ".agents/harness.json"], {
+      cwd: sandboxRoot,
+      encoding: "utf8",
+      timeout: 5000,
+    }).status,
+    0
+  );
 
   // 16. PROP-10: Incremental formatting gate (ruff format --check & prettier --check + --staged)
   fs.writeFileSync(
@@ -1372,7 +1437,9 @@ describe("TestSpecRemovalContract", () => {
       }
 
       const expectedPaths = [
+        "docs/adr/TEMPLATE.md",
         "docs/adr/superseded/.gitkeep",
+        "docs/standards/.gitkeep",
         "docs/runbooks/.gitkeep",
         "docs/reference/INDEX.md",
         "tests/.gitkeep",
@@ -1394,8 +1461,8 @@ describe("TestSpecRemovalContract", () => {
         .sort();
       assert.deepEqual(
         docsEntries,
-        ["adr", "reference", "runbooks"],
-        `harness init must create ONLY docs/{adr,reference,runbooks}, got: ${JSON.stringify(docsEntries)}`
+        ["adr", "reference", "runbooks", "standards"],
+        `harness init must create ONLY docs/{adr,reference,runbooks,standards}, got: ${JSON.stringify(docsEntries)}`
       );
 
       const doctorRes = runCli(sandboxRoot, ["doctor", "--json"]);
@@ -1531,11 +1598,34 @@ describe("TestLeanDocsAndRemovedRulesContract", () => {
     });
   });
 
-  it("test_doctor_permits_lean_three_docs_subdirs_without_shell_docs", () => {
+  it("test_doctor_permits_lean_four_docs_subdirs_without_shell_docs", () => {
     withInitializedSandbox("lean-docs-valid", (sandboxRoot) => {
       fs.writeFileSync(
         path.join(sandboxRoot, "docs", "adr", "0001-use-sqlite.md"),
-        "# 0001 Use SQLite\n\nStatus: Accepted\n",
+        [
+          "# ADR-0001: Use SQLite",
+          "",
+          "- Status: Accepted",
+          "- Date: 2026-04-12",
+          "",
+          "## Context",
+          "",
+          "Need an embedded local database.",
+          "",
+          "## Decision",
+          "",
+          "Use SQLite for single-node storage.",
+          "",
+          "## Consequences",
+          "",
+          "Zero external database daemon required.",
+          "",
+        ].join("\n"),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(sandboxRoot, "docs", "standards", "coding-style.md"),
+        "# Coding Style\n\nKeep modules small.\n",
         "utf8"
       );
       fs.writeFileSync(
@@ -1551,6 +1641,24 @@ describe("TestLeanDocsAndRemovedRulesContract", () => {
       fs.appendFileSync(
         path.join(sandboxRoot, "docs", "reference", "INDEX.md"),
         "| `spec.txt` | Vendor specification | Frozen |\n",
+        "utf8"
+      );
+      fs.mkdirSync(path.join(sandboxRoot, ".agents"), { recursive: true });
+      fs.writeFileSync(
+        path.join(sandboxRoot, ".agents", "harness.json"),
+        JSON.stringify(
+          {
+            docs: {
+              allowlist: {
+                standards: ["coding-style.md"],
+                runbooks: ["deploy.md"],
+                reference: ["spec.txt"],
+              },
+            },
+          },
+          null,
+          2
+        ),
         "utf8"
       );
 

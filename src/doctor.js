@@ -1,9 +1,30 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import {
+  DOC_RULES,
+  UPDATED_DIR001_RULE,
+  UPDATED_REF002_RULE,
+  formatRef002Message,
+  validateDocsConfig,
+  checkProtectedHarnessConfig,
+  checkAdrTemplateCompliance,
+  checkDocsGovernance,
+} from "./doctor-docs.js";
+import {
+  EXTRA_ROOT_ALLOWED_FILES,
+  isSupportedSourceFile,
+  maskCommentsForFile,
+  resolveLanguageLayerMetadata,
+  extractMultiLangImports,
+  doesImportHitLayer,
+  isMultiLangTestFile,
+  checkMultiLangTestNaming,
+} from "./doctor-langs.js";
 
 const ALLOWED_HARNESS_CONFIG_KEYS = new Set([
   "rootAllowlist",
+  "docs",
   "protectedPaths",
   "protectedMatrices",
   "worktreeSharedPaths",
@@ -20,16 +41,11 @@ export const RULES = {
     code: "CFG001",
     title: "Invalid .agents/harness.json configuration syntax or schema",
     summary:
-      "Validates `.agents/harness.json` JSON syntax, top-level key allowlist, field types, and RegExp syntax in `architecture.coreCleanliness.forbiddenPatterns`.",
+      "Validates `.agents/harness.json` JSON syntax, top-level key allowlist, field types (including `docs.allowlist` and `docs.budgets`), and RegExp syntax in `architecture.coreCleanliness.forbiddenPatterns`.",
     fix: "Fix the JSON syntax, unknown top-level keys, wrong field types, or invalid RegExp patterns in `.agents/harness.json`.",
   },
-  DIR001: {
-    code: "DIR001",
-    title: "Unauthorized file or directory in repository root or docs/",
-    summary:
-      "Enforces the directory allowlist for `docs/` (`adr/`, `runbooks/`, `reference/` only; no top-level files such as `docs/README.md` or non-standard subdirectories such as `docs/architecture/` or `docs/spec/`) and repository root (standard facade docs, engineering configs, and minimal universal workspace directories; project/framework directories require `rootAllowlist` in `.agents/harness.json`). Explicitly forbids `CHANGELOG.md`, `docs/spec/`, `docs/architecture/`, `docs/README.md`, stray binary files (`.png`, `.jpg`, `.pdf`, `.zip`, etc.), temporary scripts, and non-standard `docs/` subdirectories.",
-    fix: "Move or remove the unauthorized file/directory, or declare project-specific root entries under `rootAllowlist` in `.agents/harness.json`.",
-  },
+  CFG002: DOC_RULES.CFG002,
+  DIR001: UPDATED_DIR001_RULE,
   GIT001: {
     code: "GIT001",
     title: "Sandbox directories not ignored in .gitignore",
@@ -41,7 +57,7 @@ export const RULES = {
     code: "ADR001",
     title: "Invalid or duplicate ADR filename convention",
     summary:
-      "ADR documents in `docs/adr/` and `docs/adr/superseded/` must use a unique 4-digit prefix: `NNNN-<slug>.md`.",
+      "ADR documents in `docs/adr/` and `docs/adr/superseded/` (excluding `docs/adr/TEMPLATE.md`) must use a unique 4-digit prefix: `NNNN-<slug>.md`.",
     fix: "Rename the file to a unique `NNNN-<slug>.md` (e.g., `0001-use-postgres.md`) or create ADRs with `harness adr new`.",
   },
   ADR002: {
@@ -51,6 +67,10 @@ export const RULES = {
       "ADRs marked `Superseded` must be archived in `docs/adr/superseded/` with both a `Superseded by` reference and a non-empty `## 失效说明` or `## Superseded Note` section, while active ADRs stay in `docs/adr/`.",
     fix: "Run `harness adr supersede <old-id> <new-id>` or ensure the archived ADR has `Superseded by` metadata and a non-empty `## 失效说明` / `## Superseded Note` section.",
   },
+  ADR003: DOC_RULES.ADR003,
+  DOC001: DOC_RULES.DOC001,
+  DOC002: DOC_RULES.DOC002,
+  DOC003: DOC_RULES.DOC003,
   REF001: {
     code: "REF001",
     title: "Unindexed file in docs/reference/ or malformed 3-column INDEX.md table",
@@ -58,13 +78,7 @@ export const RULES = {
       "Every file stored in `docs/reference/` (except `INDEX.md`) must be registered in column 1 of a strict 3-column Markdown table in `docs/reference/INDEX.md`.",
     fix: "Maintain a 3-column table (`| 文件路径 | 来源链接 / 背景说明 | 备注 |`) in `docs/reference/INDEX.md` with every reference file listed in column 1.",
   },
-  REF002: {
-    code: "REF002",
-    title: "In-place modification of frozen docs/reference/ file",
-    summary:
-      "Blocks in-place modifications to already-committed files under `docs/reference/` (excluding `docs/reference/INDEX.md`) across staged and unstaged Git diffs.",
-    fix: "Revert the in-place edit (`git checkout HEAD -- <path>`) and add a new supplement file registered in `docs/reference/INDEX.md`, or set `HARNESS_ALLOW_PROTECTED=1` for authorized maintenance.",
-  },
+  REF002: UPDATED_REF002_RULE,
   LNK001: {
     code: "LNK001",
     title: "Missing local link target or case mismatch",
@@ -97,7 +111,7 @@ export const RULES = {
     code: "TST001",
     title: "Invalid test file naming or missing Test<Subject> hierarchy",
     summary:
-      "Test files in `tests/` must be named by domain capability (`tests/test_<domain>.py` or `tests/<domain>.test.ts`, never `test_phase1.py` or `test1.test.ts`), group Python test functions inside `class Test<Subject>:` with `def test_<scenario>_<expected>()`, and group TypeScript/JavaScript tests inside `describe(\"Test<Subject>\", ...)` with `it(\"test_<scenario>_<expected>\", ...)`.",
+      "Test files in `tests/` must be named by domain capability (`tests/test_<domain>.py`, `tests/<domain>.test.ts`, `<domain>_test.go`, `<Domain>Tests.swift`, `tests/<domain>.rs`, or JVM `<Domain>Tests.java/.kt`, never `test_phase1.py`, `test1.test.ts`, `phase1_test.go`, `Stage2Tests.swift`, or `test_phase1.rs`), group Python test functions inside `class Test<Subject>:` with `def test_<scenario>_<expected>()`, and group TypeScript/JavaScript tests inside `describe(\"Test<Subject>\", ...)` with `it(\"test_<scenario>_<expected>\", ...)`.",
     fix: "Rename the file by domain capability and group test cases inside `class Test<Subject>:` (`def test_<scenario>_<expected>()`) or `describe(\"Test<Subject>\", ...)` (`it(\"test_<scenario>_<expected>\", ...)`).",
   },
   TST002: {
@@ -139,14 +153,14 @@ export const RULES = {
     code: "AST001",
     title: "Violation of declarative architecture layer dependency boundary",
     summary:
-      "Enforces one-way import boundaries between architectural layers declared under `architecture.layers` in `.agents/harness.json`.",
+      "Enforces one-way import boundaries between architectural layers declared under `architecture.layers` in `.agents/harness.json` across Python, JS/TS, Swift (`Package.swift`), Go (`go.mod`), Rust (`Cargo.toml`), Java/Kotlin, and C/C++/ObjC.",
     fix: "Remove the disallowed cross-layer import or invert the dependency to respect `allowImportsFrom` in `.agents/harness.json`.",
   },
   AST002: {
     code: "AST002",
     title: "Forbidden domain-specific literal or pattern in core module",
     summary:
-      "Scans core module paths declared under `architecture.coreCleanliness` in `.agents/harness.json` for forbidden site-specific domains, IDs, or hardcoded patterns.",
+      "Scans core module paths declared under `architecture.coreCleanliness` in `.agents/harness.json` for forbidden site-specific domains, IDs, or hardcoded patterns with language-aware comment masking (Python, JS/TS, Swift, Go, Rust, JVM, C-family, C#, Ruby, Shell).",
     fix: "Extract the site/domain-specific literal into declarative configuration or adapter modules outside the core layer.",
   },
 };
@@ -172,6 +186,7 @@ const IGNORED_WALK_DIRS = new Set([
 
 const DEFAULT_DOCS_ALLOWED_DIRS = new Set([
   "adr",
+  "standards",
   "runbooks",
   "reference",
 ]);
@@ -302,6 +317,7 @@ const DEFAULT_ROOT_ALLOWED_FILES = new Set([
   "netlify.toml",
   "fly.toml",
   "render.yaml",
+  ...EXTRA_ROOT_ALLOWED_FILES,
 ]);
 
 // Universal workspace roles only. Project/framework directories belong in rootAllowlist.
@@ -478,6 +494,11 @@ function loadAndValidateHarnessConfig(targetRoot = process.cwd()) {
                 `'architecture.layers[${idx}].allowImportsFrom' in '.agents/harness.json' must be an array of strings.`
               );
             }
+            if (layer.modules !== undefined && !isStringArray(layer.modules)) {
+              issues.push(
+                `'architecture.layers[${idx}].modules' in '.agents/harness.json' must be an array of strings.`
+              );
+            }
           });
         }
       }
@@ -568,6 +589,8 @@ function loadAndValidateHarnessConfig(targetRoot = process.cwd()) {
       }
     }
   }
+
+  validateDocsConfig(parsed, issues);
 
   return { config: parsed, issues };
 }
@@ -1637,6 +1660,7 @@ export function checkWorkspace(targetRoot = process.cwd()) {
   for (const configIssue of configIssues) {
     addDiag("CFG001", ".agents/harness.json", 1, configIssue);
   }
+  checkProtectedHarnessConfig(targetRoot, addDiag);
   const gitignorePatterns = loadGitignorePatterns(targetRoot);
   const gitWorkspaceFiles = queryGitWorkspaceFiles(targetRoot);
   const gitWorkspaceSet = Array.isArray(gitWorkspaceFiles) ? new Set(gitWorkspaceFiles) : null;
@@ -1670,13 +1694,13 @@ export function checkWorkspace(targetRoot = process.cwd()) {
             entry.name === "spec"
               ? "Migrate any unimplemented specs to GitHub Issues and remove 'docs/spec/'."
               : entry.name === "architecture"
-                ? "Remove 'docs/architecture/'; store decisions in 'docs/adr/', procedures in 'docs/runbooks/', or static external material in 'docs/reference/'."
-                : `Move research/reference documents into 'docs/reference/' (and register in 'docs/reference/INDEX.md') or remove '${relEntry}/'.`;
+                ? "Remove 'docs/architecture/'; store decisions in 'docs/adr/', living standards in 'docs/standards/' (allowlisted), procedures in 'docs/runbooks/' (allowlisted), or frozen external material in 'docs/reference/' (allowlisted)."
+                : `Store decisions in 'docs/adr/', living standards in 'docs/standards/' (allowlisted), procedures in 'docs/runbooks/' (allowlisted), or frozen external assets in 'docs/reference/' (allowlisted), or move temporary work to 'work/' and remove '${relEntry}/'.`;
           addDiag(
             "DIR001",
             relEntry,
             1,
-            `Unauthorized directory '${relEntry}/' inside 'docs/'; only the 3 standard subdirectories ('adr/', 'runbooks/', 'reference/') are allowed.`,
+            `Unauthorized directory '${relEntry}/' inside 'docs/'; only the 4 standard subdirectories ('adr/', 'standards/', 'runbooks/', 'reference/') are allowed.`,
             fixMsg
           );
         }
@@ -1685,8 +1709,8 @@ export function checkWorkspace(targetRoot = process.cwd()) {
           "DIR001",
           relEntry,
           1,
-          `Unauthorized top-level file '${relEntry}' inside 'docs/'; files must live in 'docs/adr/', 'docs/runbooks/', or 'docs/reference/'.`,
-          `Move '${relEntry}' into 'docs/adr/', 'docs/runbooks/', or 'docs/reference/', or remove it.`
+          `Unauthorized top-level file '${relEntry}' inside 'docs/'; files must live in 'docs/adr/', 'docs/standards/', 'docs/runbooks/', or 'docs/reference/'.`,
+          `Move '${relEntry}' into 'docs/adr/', 'docs/standards/' (allowlisted), 'docs/runbooks/' (allowlisted), 'docs/reference/' (allowlisted), or 'work/', or remove it.`
         );
       }
     }
@@ -1724,7 +1748,7 @@ export function checkWorkspace(targetRoot = process.cwd()) {
         entry.name,
         1,
         `Unauthorized file '${entry.name}' in repository root; stray binary assets, screenshots, or ad-hoc scripts are not allowed in root.`,
-        `Move '${entry.name}' to 'docs/reference/' or 'work/', or add "${entry.name}" to 'rootAllowlist' in '.agents/harness.json'.`
+        `Move '${entry.name}' to 'work/' or remove it, or add "${entry.name}" to 'rootAllowlist' in '.agents/harness.json'.`
       );
     }
   }
@@ -1760,7 +1784,7 @@ export function checkWorkspace(targetRoot = process.cwd()) {
     }
   }
 
-  // 4. ADR001 & ADR002: docs/adr/ and docs/adr/superseded/
+  // 4. ADR001, ADR002 & ADR003: docs/adr/ and docs/adr/superseded/
   const adrDir = path.join(targetRoot, "docs/adr");
   if (fs.existsSync(adrDir) && fs.statSync(adrDir).isDirectory()) {
     const seenAdrIds = new Map();
@@ -1770,6 +1794,9 @@ export function checkWorkspace(targetRoot = process.cwd()) {
       for (const entry of entries) {
         if (entry.name === ".gitkeep" || entry.name === ".DS_Store") continue;
         if (!isSupersededFolder && entry.isDirectory() && entry.name === "superseded") {
+          continue;
+        }
+        if (!isSupersededFolder && !entry.isDirectory() && entry.name === "TEMPLATE.md") {
           continue;
         }
         const relPath = path.relative(targetRoot, path.join(folderAbs, entry.name)).split(path.sep).join("/");
@@ -1798,6 +1825,7 @@ export function checkWorkspace(targetRoot = process.cwd()) {
         seenAdrIds.get(prefix).push(relPath);
 
         const content = fs.readFileSync(path.join(folderAbs, entry.name), "utf8");
+        checkAdrTemplateCompliance(relPath, entry.name, content, addDiag);
         const contentNoFences = stripMarkdownCodeFences(content);
         const hasSupersededStatus =
           /(?:状态|Status)[^\r\n:：]*[:：]\s*.*Superseded/i.test(contentNoFences) ||
@@ -1851,6 +1879,15 @@ export function checkWorkspace(targetRoot = process.cwd()) {
       }
     }
   }
+
+  // 5. DOC001, DOC002 & DOC003: docs/ allowlist, anti-process guard, and optional budgets
+  checkDocsGovernance(targetRoot, harnessConfig, {
+    gitWorkspaceSet,
+    gitignorePatterns,
+    isGitIgnored,
+    matchGlob,
+    addDiag,
+  });
 
   // 6. REF001: docs/reference/ files must be registered in column 1 of a strict 3-column table in docs/reference/INDEX.md
   const refDir = path.join(targetRoot, "docs/reference");
@@ -1922,12 +1959,7 @@ export function checkWorkspace(targetRoot = process.cwd()) {
       }
     }
     for (const relFile of modifiedRefFiles) {
-      addDiag(
-        "REF002",
-        relFile,
-        1,
-        `Frozen reference file '${relFile}' was modified in place after commit; add a new supplement file instead.`
-      );
+      addDiag("REF002", relFile, 1, formatRef002Message(relFile));
     }
   }
 
@@ -2097,7 +2129,11 @@ export function checkWorkspace(targetRoot = process.cwd()) {
         if (!rel.startsWith("tests/")) continue;
         const subSegments = rel.slice("tests/".length).split("/");
         if (subSegments.slice(0, -1).some((s) => ignoredTestSubdirs.has(s))) continue;
-        if (/\.(?:py|js|jsx|mjs|cjs|ts|tsx)$/i.test(rel)) {
+        const baseName = path.posix.basename(rel);
+        if (
+          /\.(?:py|js|jsx|mjs|cjs|ts|tsx)$/i.test(rel) ||
+          isMultiLangTestFile(rel, baseName)
+        ) {
           testCodeFiles.push(path.join(targetRoot, rel));
         }
       }
@@ -2113,7 +2149,8 @@ export function checkWorkspace(targetRoot = process.cwd()) {
             walkTests(abs);
           } else if (
             entry.isFile() &&
-            /\.(?:py|js|jsx|mjs|cjs|ts|tsx)$/i.test(entry.name)
+            (/\.(?:py|js|jsx|mjs|cjs|ts|tsx)$/i.test(entry.name) ||
+              isMultiLangTestFile(rel, entry.name))
           ) {
             testCodeFiles.push(abs);
           }
@@ -2169,6 +2206,7 @@ export function checkWorkspace(targetRoot = process.cwd()) {
       const relFile = path.relative(targetRoot, testAbs).split(path.sep).join("/");
       const baseName = path.basename(testAbs);
       const isPy = baseName.endsWith(".py");
+      const isJsTsCodeFile = /\.(?:js|jsx|mjs|cjs|ts|tsx)$/i.test(baseName);
       const isJsTsTestFile = /\.(?:test|spec)\.(?:[jt]sx?|[mc]?js)$/i.test(baseName);
       const content = fs.readFileSync(testAbs, "utf8");
       const lines = content.split(/\r?\n/);
@@ -2186,6 +2224,9 @@ export function checkWorkspace(targetRoot = process.cwd()) {
 
       // TST001: File naming & Python / TypeScript / JavaScript hierarchy (PROP-05)
       if (!suppressedTestRules.has("TST001")) {
+        if (!isPy && !isJsTsCodeFile && isMultiLangTestFile(relFile, baseName)) {
+          checkMultiLangTestNaming(relFile, baseName, addDiag);
+        } else {
         const isPyTestFile =
           isPy &&
           baseName !== "__init__.py" &&
@@ -2421,6 +2462,11 @@ export function checkWorkspace(targetRoot = process.cwd()) {
             }
           }
         }
+        }
+      }
+
+      if (!isPy && !isJsTsCodeFile) {
+        continue;
       }
 
       // TST002: Forbidden mocking or business attribute monkeypatching
@@ -2770,7 +2816,7 @@ export function checkWorkspace(targetRoot = process.cwd()) {
             (rel === cleanRel ||
               rel.startsWith(`${cleanRel}/`) ||
               matchGlob(rel, rawRelDir)) &&
-            /\.(?:py|js|jsx|mjs|cjs|ts|tsx)$/i.test(rel)
+            isSupportedSourceFile(rel)
         )
         .map((rel) => path.join(targetRoot, rel));
     }
@@ -2787,10 +2833,7 @@ export function checkWorkspace(targetRoot = process.cwd()) {
         if (isGitIgnored(targetRoot, rel, gitignorePatterns)) continue;
         if (entry.isDirectory()) {
           walk(full);
-        } else if (
-          entry.isFile() &&
-          /\.(?:py|js|jsx|mjs|cjs|ts|tsx)$/i.test(entry.name)
-        ) {
+        } else if (entry.isFile() && isSupportedSourceFile(entry.name)) {
           files.push(full);
         }
       }
@@ -2815,12 +2858,25 @@ export function checkWorkspace(targetRoot = process.cwd()) {
             ? l.allowImportsFrom.map((a) => String(a).trim()).filter(Boolean)
             : []
         );
+        const modules = Array.isArray(l?.modules)
+          ? l.modules.map((m) => String(m).trim()).filter(Boolean)
+          : [];
         const dottedFull = relPath.replace(/\//g, ".");
         const dottedWithoutSrc = relPath.replace(/^src\//, "").replace(/\//g, ".");
         const strippedExt = relPath.replace(/\.(?:[jt]sx?|[mc]?js|py)$/i, "");
-        return { name, relPath, strippedExt, allowImportsFrom, dottedFull, dottedWithoutSrc };
+        return {
+          name,
+          relPath,
+          strippedExt,
+          allowImportsFrom,
+          modules,
+          dottedFull,
+          dottedWithoutSrc,
+        };
       })
       .filter((l) => l.name && l.relPath);
+
+    resolveLanguageLayerMetadata(targetRoot, normalizedLayers);
 
     for (const layer of normalizedLayers) {
       const files = collectSourceFilesInDir(layer.relPath);
@@ -2831,8 +2887,7 @@ export function checkWorkspace(targetRoot = process.cwd()) {
         const { suppressed } = parseCodeSuppressions(lines);
         if (suppressed.has("AST001")) continue;
 
-        const isPy = relFile.endsWith(".py");
-        const extractedImports = extractModuleImports(content, isPy);
+        const extractedImports = extractMultiLangImports(content, relFile, extractModuleImports);
 
         for (const imp of extractedImports) {
           for (const other of normalizedLayers) {
@@ -2865,7 +2920,7 @@ export function checkWorkspace(targetRoot = process.cwd()) {
               ) {
                 hitsOther = true;
               }
-            } else {
+            } else if (imp.type === "js") {
               let resolvedRel = "";
               if (imp.spec.startsWith(".")) {
                 resolvedRel = path
@@ -2887,6 +2942,8 @@ export function checkWorkspace(targetRoot = process.cwd()) {
               ) {
                 hitsOther = true;
               }
+            } else {
+              hitsOther = doesImportHitLayer(imp, other, fileAbs, targetRoot);
             }
 
             if (
@@ -2932,9 +2989,11 @@ export function checkWorkspace(targetRoot = process.cwd()) {
           const { suppressed } = parseCodeSuppressions(lines);
           if (suppressed.has("AST002")) continue;
 
-          const commentMaskedLines = maskCodeComments(content, relFile.endsWith(".py")).split(
-            /\r?\n/
-          );
+          const commentMaskedLines = maskCommentsForFile(
+            content,
+            relFile,
+            maskCodeComments
+          ).split(/\r?\n/);
           for (let i = 0; i < commentMaskedLines.length; i++) {
             const lineNum = i + 1;
             const maskedLine = commentMaskedLines[i];

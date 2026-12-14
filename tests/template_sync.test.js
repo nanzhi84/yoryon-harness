@@ -64,14 +64,20 @@ function copyTemplateMastersFromInitializedSandbox(sandbox) {
   const templatesDir = path.join(sandbox, "templates");
   fs.mkdirSync(path.join(templatesDir, "docs", "reference"), { recursive: true });
   fs.mkdirSync(path.join(templatesDir, "docs", "adr", "superseded"), { recursive: true });
+  fs.mkdirSync(path.join(templatesDir, "docs", "standards"), { recursive: true });
   fs.mkdirSync(path.join(templatesDir, "docs", "runbooks"), { recursive: true });
   fs.copyFileSync(path.join(sandbox, "README.md"), path.join(templatesDir, "README.md"));
   fs.copyFileSync(path.join(sandbox, "AGENTS.md"), path.join(templatesDir, "AGENTS.md"));
+  fs.copyFileSync(
+    path.join(sandbox, "docs", "adr", "TEMPLATE.md"),
+    path.join(templatesDir, "docs", "adr", "TEMPLATE.md")
+  );
   fs.copyFileSync(
     path.join(sandbox, "docs", "reference", "INDEX.md"),
     path.join(templatesDir, "docs", "reference", "INDEX.md")
   );
   fs.writeFileSync(path.join(templatesDir, "docs", "adr", "superseded", ".gitkeep"), "", "utf8");
+  fs.writeFileSync(path.join(templatesDir, "docs", "standards", ".gitkeep"), "", "utf8");
   fs.writeFileSync(path.join(templatesDir, "docs", "runbooks", ".gitkeep"), "", "utf8");
 }
 

@@ -9,6 +9,7 @@ const TEMPLATES_DIR = path.resolve(__dirname, "../templates");
 
 const REQUIRED_DIRS = [
   "docs/adr/superseded",
+  "docs/standards",
   "docs/runbooks",
   "docs/reference",
   "tests",
@@ -84,6 +85,7 @@ export function runInit(targetRoot = process.cwd(), options = {}) {
   const templateFiles = [
     { path: "AGENTS.md", overwrite: force },
     { path: "README.md", overwrite: false },
+    { path: "docs/adr/TEMPLATE.md", overwrite: force },
     { path: "docs/reference/INDEX.md", overwrite: false },
   ];
 
@@ -95,6 +97,7 @@ export function runInit(targetRoot = process.cwd(), options = {}) {
   // Keep .gitkeep in empty tracked dirs if those dirs have no files yet
   const gitkeepDirs = [
     "docs/adr/superseded",
+    "docs/standards",
     "docs/runbooks",
     "tests",
   ];
@@ -139,8 +142,15 @@ export function runSync(targetRoot = process.cwd(), options = {}) {
     }
   }
 
-  const res = copyTemplateFile("AGENTS.md", targetRoot, { overwrite: Boolean(force) });
-  actions.push(`${res.status.padEnd(7)} ${res.relPath}`);
+  const syncTemplateFiles = [
+    { path: "AGENTS.md", overwrite: Boolean(force) },
+    { path: "docs/adr/TEMPLATE.md", overwrite: false },
+    { path: "docs/reference/INDEX.md", overwrite: false },
+  ];
+  for (const item of syncTemplateFiles) {
+    const res = copyTemplateFile(item.path, targetRoot, { overwrite: item.overwrite });
+    actions.push(`${res.status.padEnd(7)} ${res.relPath}`);
+  }
 
   if (ensureGitignore(targetRoot)) {
     actions.push("merged  .gitignore (work/, artifacts/)");

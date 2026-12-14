@@ -400,6 +400,11 @@ describe("TestStopHookLightweightGuard", () => {
         JSON.stringify(
           {
             rootAllowlist: [".venv", "node_modules"],
+            docs: {
+              allowlist: {
+                runbooks: ["source-adaptation-matrix.csv"],
+              },
+            },
             protectedMatrices: [
               {
                 path: matrixRel,

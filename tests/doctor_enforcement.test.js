@@ -177,6 +177,14 @@ describe("TestHarnessConfigValidation", () => {
         JSON.stringify(
           {
             rootAllowlist: ["templates"],
+            docs: {
+              allowlist: {
+                runbooks: ["matrix.csv"],
+              },
+              budgets: {
+                standards: { maxFiles: 10 },
+              },
+            },
             protectedPaths: ["tests/verifiers/**"],
             protectedMatrices: [
               {
@@ -226,15 +234,26 @@ describe("TestReferenceImmutability", () => {
   it("test_modifying_committed_reference_file_unstaged_and_staged_fails_with_ref002", () => {
     withInitializedGitSandbox("ref002-edit-", (sandbox) => {
       const refFile = path.join(sandbox, "docs", "reference", "vendor-spec.md");
-      fs.writeFileSync(refFile, "# Vendor Spec\n\nFrozen baseline v1.\n", "utf8");
+      fs.writeFileSync(refFile, "# Vendor Spec\n\nFrozen baseline.\n", "utf8");
       fs.appendFileSync(
         path.join(sandbox, "docs", "reference", "INDEX.md"),
-        "| `vendor-spec.md` | External vendor spec v1 | Frozen |\n",
+        "| `vendor-spec.md` | External vendor spec | Frozen |\n",
+        "utf8"
+      );
+      fs.mkdirSync(path.join(sandbox, ".agents"), { recursive: true });
+      fs.writeFileSync(
+        path.join(sandbox, ".agents", "harness.json"),
+        JSON.stringify({ docs: { allowlist: { reference: ["vendor-spec.md"] } } }, null, 2),
         "utf8"
       );
 
       assert.equal(runGit(sandbox, ["add", "-A"]).status, 0);
-      assert.equal(runGit(sandbox, ["commit", "-m", "chore: freeze vendor spec"]).status, 0);
+      assert.equal(
+        runGit(sandbox, ["commit", "-m", "chore: freeze vendor spec"], {
+          env: { ...cleanEnvWithoutProtectedOverride(), HARNESS_ALLOW_PROTECTED: "1" },
+        }).status,
+        0
+      );
 
       const clean = runDoctorJson(sandbox);
       assert.equal(clean.status, 0, JSON.stringify(clean.report.diagnostics));
@@ -266,27 +285,48 @@ describe("TestReferenceImmutability", () => {
   it("test_adding_new_reference_file_and_updating_index_passes_ref002", () => {
     withInitializedGitSandbox("ref002-add-new-", (sandbox) => {
       fs.writeFileSync(
-        path.join(sandbox, "docs", "reference", "vendor-spec-v1.md"),
-        "# Vendor Spec v1\n",
+        path.join(sandbox, "docs", "reference", "vendor-auth-spec.md"),
+        "# Vendor Auth Spec\n",
         "utf8"
       );
       fs.appendFileSync(
         path.join(sandbox, "docs", "reference", "INDEX.md"),
-        "| `vendor-spec-v1.md` | External vendor spec v1 | Frozen |\n",
+        "| `vendor-auth-spec.md` | External vendor auth spec | Frozen |\n",
+        "utf8"
+      );
+      fs.mkdirSync(path.join(sandbox, ".agents"), { recursive: true });
+      fs.writeFileSync(
+        path.join(sandbox, ".agents", "harness.json"),
+        JSON.stringify(
+          {
+            docs: {
+              allowlist: {
+                reference: ["vendor-auth-spec.md", "vendor-billing-spec.md"],
+              },
+            },
+          },
+          null,
+          2
+        ),
         "utf8"
       );
       assert.equal(runGit(sandbox, ["add", "-A"]).status, 0);
-      assert.equal(runGit(sandbox, ["commit", "-m", "chore: baseline"]).status, 0);
+      assert.equal(
+        runGit(sandbox, ["commit", "-m", "chore: baseline"], {
+          env: { ...cleanEnvWithoutProtectedOverride(), HARNESS_ALLOW_PROTECTED: "1" },
+        }).status,
+        0
+      );
 
-      // Add a new supplement file and update INDEX.md
+      // Add a new allowlisted external reference file and update INDEX.md
       fs.writeFileSync(
-        path.join(sandbox, "docs", "reference", "vendor-spec-v2.md"),
-        "# Vendor Spec v2\n",
+        path.join(sandbox, "docs", "reference", "vendor-billing-spec.md"),
+        "# Vendor Billing Spec\n",
         "utf8"
       );
       fs.appendFileSync(
         path.join(sandbox, "docs", "reference", "INDEX.md"),
-        "| `vendor-spec-v2.md` | External vendor spec v2 | Supplement |\n",
+        "| `vendor-billing-spec.md` | External vendor billing spec | Frozen |\n",
         "utf8"
       );
 
@@ -318,8 +358,19 @@ describe("TestReferenceImmutability", () => {
         "| `vendor-spec.md` | External vendor spec | Frozen |\n",
         "utf8"
       );
+      fs.mkdirSync(path.join(sandbox, ".agents"), { recursive: true });
+      fs.writeFileSync(
+        path.join(sandbox, ".agents", "harness.json"),
+        JSON.stringify({ docs: { allowlist: { reference: ["vendor-spec.md"] } } }, null, 2),
+        "utf8"
+      );
       assert.equal(runGit(sandbox, ["add", "-A"]).status, 0);
-      assert.equal(runGit(sandbox, ["commit", "-m", "chore: baseline"]).status, 0);
+      assert.equal(
+        runGit(sandbox, ["commit", "-m", "chore: baseline"], {
+          env: { ...cleanEnvWithoutProtectedOverride(), HARNESS_ALLOW_PROTECTED: "1" },
+        }).status,
+        0
+      );
 
       fs.writeFileSync(refFile, "# Vendor Spec\n\nAuthorized maintainer fix.\n", "utf8");
       const allowed = runDoctorJson(sandbox, {
@@ -428,6 +479,12 @@ describe("TestReferenceIndexTable", () => {
   it("test_reference_file_in_column_one_of_three_column_table_passes_ref001", () => {
     withInitializedSandbox("ref001-valid-", (sandbox) => {
       fs.writeFileSync(path.join(sandbox, "docs", "reference", "rfc-9110.md"), "# RFC 9110\n", "utf8");
+      fs.mkdirSync(path.join(sandbox, ".agents"), { recursive: true });
+      fs.writeFileSync(
+        path.join(sandbox, ".agents", "harness.json"),
+        JSON.stringify({ docs: { allowlist: { reference: ["rfc-9110.md"] } } }, null, 2),
+        "utf8"
+      );
       fs.writeFileSync(
         path.join(sandbox, "docs", "reference", "INDEX.md"),
         [
@@ -502,7 +559,29 @@ describe("TestAdrLifecycleEnforcement", () => {
     withInitializedSandbox("adr002-sunset-", (sandbox) => {
       const adrDir = path.join(sandbox, "docs", "adr");
       const supersededFile = path.join(adrDir, "superseded", "0001-legacy-queue.md");
-      fs.writeFileSync(path.join(adrDir, "0002-event-bus.md"), "# ADR-0002: Event Bus\n\n- 状态: Accepted\n", "utf8");
+      fs.writeFileSync(
+        path.join(adrDir, "0002-event-bus.md"),
+        [
+          "# ADR-0002: Event Bus",
+          "",
+          "- 状态: Accepted",
+          "- 日期: 2026-04-12",
+          "",
+          "## Context",
+          "",
+          "Peak concurrency requires decoupled messaging.",
+          "",
+          "## Decision",
+          "",
+          "Adopt an event bus.",
+          "",
+          "## Consequences",
+          "",
+          "Higher throughput with explicit delivery semantics.",
+          "",
+        ].join("\n"),
+        "utf8"
+      );
 
       // Case 1: Has Superseded by header, but lacks sunset explanation section entirely
       fs.writeFileSync(
@@ -576,6 +655,19 @@ describe("TestAdrLifecycleEnforcement", () => {
           "# ADR-0001: Legacy Queue",
           "",
           "- Status: Superseded by [ADR-0002](../0002-event-bus.md)",
+          "- Date: 2026-04-10",
+          "",
+          "## Context",
+          "",
+          "Initial architecture used a single-process queue.",
+          "",
+          "## Decision",
+          "",
+          "Use an in-memory queue for early prototyping.",
+          "",
+          "## Consequences",
+          "",
+          "Simple initially but bounded by single-node capacity.",
           "",
           "## Superseded Note",
           "",
@@ -594,6 +686,14 @@ describe("TestAdrLifecycleEnforcement", () => {
   it("test_adr_superseded_via_cli_passes_adr001_and_adr002", () => {
     withInitializedSandbox("adr-cli-flow-", (sandbox) => {
       assert.equal(runCli(sandbox, ["adr", "new", "adopt-esm"]).status, 0);
+      const adr1 = path.join(sandbox, "docs", "adr", "0001-adopt-esm.md");
+      fs.writeFileSync(
+        adr1,
+        fs
+          .readFileSync(adr1, "utf8")
+          .replace(/<!--[\s\S]*?-->/g, "Documented context, decision, and impact for ESM adoption."),
+        "utf8"
+      );
       assert.equal(
         runCli(sandbox, [
           "adr",
@@ -604,6 +704,14 @@ describe("TestAdrLifecycleEnforcement", () => {
           "Standardize native module loading across CLI and tests",
         ]).status,
         0
+      );
+      const adr2 = path.join(sandbox, "docs", "adr", "0002-adopt-strict-esm.md");
+      fs.writeFileSync(
+        adr2,
+        fs
+          .readFileSync(adr2, "utf8")
+          .replace(/<!--[\s\S]*?-->/g, "Documented context, decision, and impact for strict ESM."),
+        "utf8"
       );
 
       const res = runDoctorJson(sandbox);
@@ -863,17 +971,57 @@ describe("TestLeanDocsEnforcement", () => {
     });
   });
 
-  it("test_dir001_allows_three_docs_subdirs_and_legacy_projects_md_while_rejecting_architecture_and_docs_readme", () => {
+  it("test_dir001_allows_four_docs_subdirs_and_legacy_projects_md_while_rejecting_architecture_and_docs_readme", () => {
     withInitializedSandbox("lean-docs-dir001-", (sandbox) => {
-      // Valid files under adr/, runbooks/, reference/ and legacy root PROJECTS.md pass cleanly
+      // Valid files under adr/, standards/, runbooks/, reference/ and legacy root PROJECTS.md pass cleanly
       fs.writeFileSync(
         path.join(sandbox, "docs", "adr", "0001-adopt-esm.md"),
-        "# 0001 Adopt ESM\n\nStatus: Accepted\n",
+        [
+          "# ADR-0001: Adopt ESM",
+          "",
+          "- Status: Accepted",
+          "- Date: 2026-04-12",
+          "",
+          "## Context",
+          "",
+          "Standardize module format across CLI and tests.",
+          "",
+          "## Decision",
+          "",
+          "Use native ES modules.",
+          "",
+          "## Consequences",
+          "",
+          "Consistent imports without transpilation.",
+          "",
+        ].join("\n"),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(sandbox, "docs", "standards", "api-style.md"),
+        "# API Style\n\nKeep CLI flags consistent.\n",
         "utf8"
       );
       fs.writeFileSync(
         path.join(sandbox, "docs", "runbooks", "release.md"),
         "# Release\n\nRun checks.\n",
+        "utf8"
+      );
+      fs.mkdirSync(path.join(sandbox, ".agents"), { recursive: true });
+      fs.writeFileSync(
+        path.join(sandbox, ".agents", "harness.json"),
+        JSON.stringify(
+          {
+            docs: {
+              allowlist: {
+                standards: ["api-style.md"],
+                runbooks: ["release.md"],
+              },
+            },
+          },
+          null,
+          2
+        ),
         "utf8"
       );
       fs.writeFileSync(path.join(sandbox, "PROJECTS.md"), "# Legacy Projects\n", "utf8");

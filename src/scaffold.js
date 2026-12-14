@@ -26,6 +26,7 @@ function getNextAdrNumber(targetRoot) {
   for (const dir of dirs) {
     if (!fs.existsSync(dir)) continue;
     for (const name of fs.readdirSync(dir)) {
+      if (name === "TEMPLATE.md") continue;
       const m = name.match(/^(\d{4})-/);
       if (m) {
         const num = parseInt(m[1], 10);
@@ -38,16 +39,22 @@ function getNextAdrNumber(targetRoot) {
 
 function findAdrByPrefix(dir, idInput) {
   if (!fs.existsSync(dir)) return null;
-  const padded = String(parseInt(idInput, 10)).padStart(4, "0");
+  const parsed = parseInt(idInput, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  const padded = String(parsed).padStart(4, "0");
   const files = fs.readdirSync(dir);
-  return files.find((f) => f.startsWith(`${padded}-`) && f.endsWith(".md")) || null;
+  return (
+    files.find((f) => f !== "TEMPLATE.md" && f.startsWith(`${padded}-`) && f.endsWith(".md")) ||
+    null
+  );
 }
 
 /**
  * `harness adr new <slug>`
  */
 export function createAdr(targetRoot, rawTitle, { supersedes = null } = {}) {
-  const slug = toSlug(rawTitle);
+  const title = String(rawTitle || "").trim();
+  const slug = toSlug(title);
   if (!slug) {
     console.error("Usage: harness adr new <decision-slug>");
     return { code: 1, filename: null };
@@ -64,7 +71,7 @@ export function createAdr(targetRoot, rawTitle, { supersedes = null } = {}) {
     ? `- **取代决策 (Supersedes)**：[${supersedes}](superseded/${supersedes})\n`
     : "";
 
-  const content = `# ADR-${num}: ${rawTitle}
+  const content = `# ADR-${num}: ${title}
 
 - **状态 (Status)**：Accepted
 - **日期 (Date)**：${todayDateString()}
@@ -109,6 +116,10 @@ export function supersedeAdr(targetRoot, oldIdInput, newTargetInput, options = {
   }
 
   // Check if newTargetInput refers to an existing ADR in docs/adr/ or if we should create a new one
+  if (newTargetInput.toLowerCase() === "template.md") {
+    console.error("Cannot supersede an ADR with TEMPLATE.md; provide a target ADR number or new slug.");
+    return 1;
+  }
   let newFilename = null;
   if (/^\d+$/.test(newTargetInput)) {
     newFilename = findAdrByPrefix(adrDir, newTargetInput);
@@ -116,7 +127,10 @@ export function supersedeAdr(targetRoot, oldIdInput, newTargetInput, options = {
       console.error(`Could not find target ADR matching '${newTargetInput}' in docs/adr/.`);
       return 1;
     }
-  } else if (newTargetInput.endsWith(".md") && fs.existsSync(path.join(adrDir, newTargetInput))) {
+  } else if (
+    /^\d{4}-.+\.md$/i.test(newTargetInput) &&
+    fs.existsSync(path.join(adrDir, newTargetInput))
+  ) {
     newFilename = newTargetInput;
   } else {
     const created = createAdr(targetRoot, newTargetInput, { supersedes: oldFilename });

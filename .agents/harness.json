@@ -3,6 +3,13 @@
     "templates",
     ".github"
   ],
+  "docs": {
+    "allowlist": {
+      "reference": [
+        "logo.svg"
+      ]
+    }
+  },
   "architecture": {
     "layers": [
       {
@@ -76,6 +83,19 @@
       {
         "name": "doctor",
         "path": "src/doctor.js",
+        "allowImportsFrom": [
+          "doctor-docs",
+          "doctor-langs"
+        ]
+      },
+      {
+        "name": "doctor-docs",
+        "path": "src/doctor-docs.js",
+        "allowImportsFrom": []
+      },
+      {
+        "name": "doctor-langs",
+        "path": "src/doctor-langs.js",
         "allowImportsFrom": []
       },
       {

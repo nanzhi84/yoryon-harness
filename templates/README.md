@@ -11,4 +11,4 @@ harness doctor
 ## Docs
 
 - [AGENTS.md](AGENTS.md)
-- [docs/adr/](docs/adr/) · [docs/runbooks/](docs/runbooks/) · [docs/reference/INDEX.md](docs/reference/INDEX.md)
+- [docs/adr/](docs/adr/) · [docs/standards/](docs/standards/) · [docs/runbooks/](docs/runbooks/) · [docs/reference/INDEX.md](docs/reference/INDEX.md)

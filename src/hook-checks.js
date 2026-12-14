@@ -19,6 +19,54 @@ const PRETTIER_CONFIG_RE =
   /(?:^|\/)(?:\.prettierrc(?:\.(?:[mc]?js|json|ya?ml))?|prettier\.config\.[mc]?js)$/i;
 const TSC_TRIGGER_RE =
   /(?:\.(?:[mc]?[jt]sx?|d\.ts)$|(?:^|\/)(?:tsconfig(?:\.[^/]+)?\.json|jsconfig\.json|package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?))$/i;
+const RUSTFMT_CONFIG_RE = /(?:^|\/)(?:rustfmt\.toml|\.rustfmt\.toml)$/i;
+const RUST_WALK_IGNORED_DIRS = new Set([
+  ".git",
+  "target",
+  "node_modules",
+  ".venv",
+  "venv",
+  "work",
+  "artifacts",
+  "dist",
+  "build",
+]);
+
+function collectRustFiles(targetRoot) {
+  const results = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (RUST_WALK_IGNORED_DIRS.has(entry.name) || entry.name === ".DS_Store") continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile() && /\.rs$/i.test(entry.name)) {
+        results.push(path.relative(targetRoot, full).split(path.sep).join("/"));
+      }
+    }
+  };
+  walk(targetRoot);
+  return results;
+}
+
+function detectCargoEdition(targetRoot) {
+  const cargoPath = path.join(targetRoot, "Cargo.toml");
+  if (!fs.existsSync(cargoPath)) return null;
+  let content = "";
+  try {
+    content = fs.readFileSync(cargoPath, "utf8");
+  } catch {
+    return null;
+  }
+  const m = content.match(/^\s*edition\s*=\s*["'](\d{4})["']/m);
+  return m ? m[1] : null;
+}
 
 function runToolAsync(bin, args, { cwd, env, timeoutMs = 25000 }) {
   return new Promise((resolve) => {
@@ -90,7 +138,7 @@ function toRepoRelativePath(targetRoot, rawFile) {
 
 /**
  * Run zero-tolerance static type, linter, and incremental formatting checks concurrently
- * (Pyright, explicitly-configured Pyrefly, Ruff, Ruff Format, ESLint, Prettier, TypeScript).
+ * (Pyright, explicitly-configured Pyrefly, Ruff, Ruff Format, ESLint, Prettier, TypeScript, gofmt, rustfmt).
  */
 export async function checkStaticTypes(targetRoot = process.cwd(), options = {}) {
   const { staged = false, full = false } = options;
@@ -559,6 +607,120 @@ export async function checkStaticTypes(targetRoot = process.cwd(), options = {})
               }
             }
             return { issues: localIssues, errorCount: errCnt, warningCount: warnCnt };
+          })()
+        );
+      }
+    }
+  }
+
+  // Go incremental format check (`gofmt -l`, if go.mod/go.work exists and gofmt is installed)
+  const hasGoManifest =
+    fs.existsSync(path.join(targetRoot, "go.mod")) ||
+    fs.existsSync(path.join(targetRoot, "go.work"));
+  if (hasGoManifest) {
+    const gofmtBin = findInPath("gofmt", targetRoot, childEnv);
+    if (gofmtBin) {
+      const gofmtTargets = isGitIncremental
+        ? existingChangedFiles.filter((f) => /\.go$/i.test(f))
+        : ["."];
+      if (gofmtTargets.length > 0) {
+        tasks.push(
+          (async () => {
+            const localIssues = [];
+            let errCnt = 0;
+            const procGofmt = await runToolAsync(gofmtBin, ["-l", ...gofmtTargets], {
+              cwd: targetRoot,
+              env: childEnv,
+              timeoutMs: 10000,
+            });
+            if (procGofmt.status === 127 || procGofmt.status === 124) {
+              return { issues: [], errorCount: 0, warningCount: 0 };
+            }
+            const unformatted = String(procGofmt.stdout || "")
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter(Boolean);
+            for (const rawFile of unformatted.slice(0, 30)) {
+              const relPath = toRepoRelativePath(targetRoot, rawFile);
+              errCnt += 1;
+              localIssues.push(
+                `- [gofmt] ${relPath}:1:1 [error] File is not formatted; run \`gofmt -w ${relPath}\`.`
+              );
+            }
+            if (procGofmt.status !== 0 && localIssues.length === 0) {
+              const errLines = String(procGofmt.stderr || "")
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .filter(Boolean);
+              for (const errLine of errLines.slice(0, 30)) {
+                errCnt += 1;
+                localIssues.push(`- [gofmt] ${errLine}`);
+              }
+            }
+            return { issues: localIssues, errorCount: errCnt, warningCount: 0 };
+          })()
+        );
+      }
+    }
+  }
+
+  // Rust incremental format check (`rustfmt --check`, if Cargo.toml exists and rustfmt is installed)
+  const hasCargoManifest = fs.existsSync(path.join(targetRoot, "Cargo.toml"));
+  if (hasCargoManifest) {
+    const rustfmtBin = findInPath("rustfmt", targetRoot, childEnv);
+    if (rustfmtBin) {
+      const rustfmtConfigTouched =
+        !isGitIncremental || allTouchedPaths.some((f) => RUSTFMT_CONFIG_RE.test(f));
+      const changedRsFiles = isGitIncremental
+        ? existingChangedFiles.filter((f) => /\.rs$/i.test(f))
+        : null;
+      const rsTargets =
+        !isGitIncremental || (rustfmtConfigTouched && changedRsFiles.length === 0)
+          ? collectRustFiles(targetRoot)
+          : changedRsFiles;
+
+      if (rsTargets.length > 0) {
+        const hasRustfmtConfig =
+          fs.existsSync(path.join(targetRoot, "rustfmt.toml")) ||
+          fs.existsSync(path.join(targetRoot, ".rustfmt.toml"));
+        const cargoEdition = hasRustfmtConfig ? null : detectCargoEdition(targetRoot);
+        const rustfmtArgs = cargoEdition
+          ? ["--edition", cargoEdition, "--check", ...rsTargets]
+          : ["--check", ...rsTargets];
+
+        tasks.push(
+          (async () => {
+            const localIssues = [];
+            let errCnt = 0;
+            const procRustfmt = await runToolAsync(rustfmtBin, rustfmtArgs, {
+              cwd: targetRoot,
+              env: childEnv,
+              timeoutMs: 12000,
+            });
+            if (procRustfmt.status === 127 || procRustfmt.status === 124) {
+              return { issues: [], errorCount: 0, warningCount: 0 };
+            }
+            if (procRustfmt.status !== 0) {
+              const out = `${procRustfmt.stdout || ""}\n${procRustfmt.stderr || ""}`;
+              const seenFiles = new Set();
+              for (const line of out.split(/\r?\n/)) {
+                const m = line.match(/^Diff in\s+(.+?)(?:\s+at line\s+\d+|:\d+)?:?\s*$/);
+                if (m && m[1]) {
+                  const relPath = toRepoRelativePath(targetRoot, m[1].trim());
+                  if (!seenFiles.has(relPath)) {
+                    seenFiles.add(relPath);
+                  }
+                }
+              }
+              const targets = seenFiles.size > 0 ? [...seenFiles] : rsTargets;
+              for (const unformattedFile of targets.slice(0, 30)) {
+                errCnt += 1;
+                localIssues.push(
+                  `- [rustfmt] ${unformattedFile}:1:1 [error] File is not formatted; run \`rustfmt ${unformattedFile}\`.`
+                );
+              }
+            }
+            return { issues: localIssues, errorCount: errCnt, warningCount: 0 };
           })()
         );
       }
